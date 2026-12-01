@@ -1,0 +1,68 @@
+{
+  "base": "ce9bfe7",
+  "files": 8,
+  "added": 647,
+  "removed": 31,
+  "per_file": {
+    "base_timing.py": {
+      "added": 4,
+      "removed": 1
+    },
+    "config.py": {
+      "added": 40,
+      "removed": 8
+    },
+    "extended_timing.py": {
+      "added": 8,
+      "removed": 1
+    },
+    "inference_timing.py": {
+      "added": 447,
+      "removed": 6
+    },
+    "llm_util.py": {
+      "added": 15,
+      "removed": 5
+    },
+    "memory_estimation.py": {
+      "added": 43,
+      "removed": 0
+    },
+    "simulate_inference_graph.py": {
+      "added": 15,
+      "removed": 1
+    },
+    "train_timing.py": {
+      "added": 75,
+      "removed": 9
+    }
+  },
+  "new_files": [
+    "configs/hardware-config/project2/a100_bw0p5x.yaml",
+    "configs/hardware-config/project2/a100_bw2x.yaml",
+    "configs/hardware-config/project2/a100_bw4x.yaml",
+    "configs/hardware-config/project2/a100_compute0p5x.yaml",
+    "configs/hardware-config/project2/a100_compute2x.yaml",
+    "configs/hardware-config/project2/a100_compute4x.yaml",
+    "configs/hardware-config/project2/a100_mem160GB.yaml",
+    "configs/hardware-config/project2/a100_mem24GB.yaml",
+    "configs/hardware-config/project2/a100_mem40GB.yaml",
+    "configs/hardware-config/project2/rtx3070_laptop.yaml",
+    "configs/model-config/project2/gemma_3_4b_dense_B16_S8192_O128.yaml",
+    "configs/model-config/project2/gemma_3_4b_dense_B16_S8192_O256.yaml",
+    "configs/model-config/project2/gemma_3_4b_swa_B16_S8192_O128.yaml",
+    "configs/model-config/project2/gemma_3_4b_swa_B16_S8192_O256.yaml",
+    "project2/case_studies.py",
+    "project2/diff_stat.py",
+    "project2/make_hardware.py",
+    "project2/plots.py",
+    "project2/run_required_eval.py",
+    "project2/slides/build_deck.py",
+    "project2/slides/deckkit.py",
+    "project2/swa.py",
+    "project2/validate_3070.py",
+    "project2/validate_published.py",
+    "reproduce.py",
+    "tests/test_sliding_window.py"
+  ]
+}

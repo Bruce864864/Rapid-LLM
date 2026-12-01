@@ -391,6 +391,12 @@ class MemoryEstimator:
                     )
 
         kv_cache_bytes_per_layer = 0.0
+        kv_cache_bytes_by_layer = None  # course helper H3, filled below for sliding-window models
+        # Project 2: without FlashAttention the attention-score tensor is seq x keys.
+        # If every layer is local, no layer ever builds more than seq x window_size.
+        attention_key_len = None
+        if mode == "inference" and callable(getattr(tc, "prefill_attention_key_len", None)):
+            attention_key_len = tc.prefill_attention_key_len(seq_len)
         if gemm_shapes is None:
             gemm_shapes_moe = llm_util.process_gemm_shapes(
                 tc,
@@ -401,6 +407,7 @@ class MemoryEstimator:
                 kv_heads=tc.kv_heads,
                 intermediate_size=tc.intermediate_size,
                 vocab_size=tc.vocab_size,
+                key_len=attention_key_len,
             )
         else:
             gemm_shapes_moe = gemm_shapes
@@ -432,7 +439,16 @@ class MemoryEstimator:
                 kv_heads=tc.kv_heads,
                 intermediate_size=tc.intermediate_size,
                 vocab_size=tc.vocab_size,
+                key_len=attention_key_len,
             )
+
+        # Project 2 case study (project_param.prefill_logits: last): the prefill logits
+        # buffer holds one token per sequence instead of the whole prompt. Off by default.
+        prefill_logits_last = getattr(tc, "prefill_logits_last_only", None)
+        if gemm_shapes is None and mode == "inference" and callable(prefill_logits_last) and prefill_logits_last():
+            last_token_linear = llm_util.reshape_gemm_to_3d((batch_size, 1, tc.hidden_dim, tc.vocab_size))
+            gemm_shapes_moe = dict(gemm_shapes_moe, linear=last_token_linear)
+            gemm_shapes_dense = dict(gemm_shapes_dense, linear=last_token_linear)
 
         gemm_type_map = {
             "qkv_proj": "qkv",
@@ -653,6 +669,28 @@ class MemoryEstimator:
                     * float(precision.kv_cache)
                     * 2.0
                 )
+                # Project 2 (course helper H3): a local (sliding-window) layer keeps at
+                # most window_size tokens of K/V, a global layer the whole context. The
+                # list has one entry per layer; simulate_train_graph.py sums it over the
+                # layers each GPU holds. An MSA layer (stretch case study) keeps the whole
+                # context plus its index keys.
+                tokens_by_layer = getattr(tc, "kv_cache_tokens_by_layer", None)
+                if callable(tokens_by_layer):
+                    layer_tokens = [int(tokens) for tokens in tokens_by_layer(kv_tokens)]
+                    index_bytes = [0.0] * len(layer_tokens)
+                    if callable(getattr(tc, "kv_index_bytes_by_layer", None)):
+                        index_bytes = [float(extra) for extra in tc.kv_index_bytes_by_layer(kv_tokens, batch_size)]
+                    if any(tokens != kv_tokens for tokens in layer_tokens) or any(index_bytes):
+                        bytes_per_token = (
+                            float(batch_size)
+                            * float(kv_heads_per_tp)
+                            * float(head_dim)
+                            * float(precision.kv_cache)
+                            * 2.0
+                        )
+                        kv_cache_bytes_by_layer = [
+                            bytes_per_token * tokens + extra for tokens, extra in zip(layer_tokens, index_bytes)
+                        ]
 
         param_gather_bytes = 0.0
         if mode == "training" and zero3_ephemeral_peak_bytes and dp > 1 and zero_stage >= 3:
@@ -661,7 +699,12 @@ class MemoryEstimator:
         if use_moe:
             transformer_mem_layer_moe = transformer_act_layer_moe + weight_memory_layer_moe
 
+        project_memory_data: Dict[str, Any] = {}
+        if kv_cache_bytes_by_layer is not None:
+            project_memory_data["kv_cache_bytes_by_layer"] = kv_cache_bytes_by_layer
+
         return {
+            **project_memory_data,
             "activation_mem_per_layer": transformer_act_layer_dense,
             "activation_mem_per_layer_inference": transformer_act_layer_inf_dense,
             "weight_mem_per_layer": weight_memory_layer_dense,

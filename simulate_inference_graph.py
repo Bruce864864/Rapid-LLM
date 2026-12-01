@@ -184,7 +184,21 @@ class DecodeGraph(Graph):
         if last_step not in sample_points:
             sample_points.append(last_step)
 
-        return sorted(sample_points)
+        # Project 2 (sliding window): a local layer reads min(context, w) cached tokens,
+        # so the step time grows with the context until the context reaches w and then
+        # only the global layers keep growing. Price the step where the context is
+        # exactly w as well; the straight lines between samples then follow both slopes.
+        # (Step s runs at a context of seq_len + s + 1 tokens.)
+        model_cfg = getattr(self.model_config, "model_config", None)
+        window = getattr(getattr(model_cfg, "attention", None), "window", None)
+        if window is not None and any(window.local_layer_mask(self.config.num_layers)):
+            kink_step = int(window.window_size) - self.config.seq_len - 1
+            if 0 < kink_step < last_step and kink_step not in sample_points:
+                sample_points.append(kink_step)
+
+        # set(): with sample_every = 1 the loop above lists step 0 a second time, which
+        # the integration rejects ("Sample points must be strictly increasing").
+        return sorted(set(sample_points))
 
     def _execute_decode_step(
         self,

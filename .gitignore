@@ -18,3 +18,5 @@ tmp/
 output*/
 memory-summary/
 *.et
+# Project 2: first draft of the slides, written by project2/slides/build_deck.py (the presented deck is SWA_Project2.pptx)
+project2/slides/SWA_Project2_generated.*

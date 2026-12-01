@@ -1,0 +1,129 @@
+# Project 2 case study (our own hardware file; the shared course configs are not edited).
+# RTX 3070 Laptop GPU (GA104, 40 SMs, 8 GB GDDR6): the GPU our decode measurements were taken on.
+# Calibrated on micro-benchmarks only (one 8192^3 GEMM: 30.606 ms; the weight pass of a batch-1 decode
+# step: 5.585 ms; CUDA-graph kernel overhead: 1.11 us), which gives a peak of 35.92 TFLOP/s (bf16)
+# and an effective memory bandwidth of 366.8 GB/s. No end-to-end decode time was used to fit it.
+sw_param:
+  full_recomputation: false
+  kernel_launch_overhead: 1.112064003944397e-06
+  dp_zero_stage: 0
+  precision:
+    tensor_format: bf16
+    kv_cache: as_tensor_format
+    parameters: as_tensor_format
+    gradients: as_tensor_format
+    grad_microbatch: as_tensor_format
+    grad_communication: as_tensor_format
+    optimizer_states: as_tensor_format
+    stats: as_tensor_format
+    master_parameters: 0.0
+  h2d_bandwidth: -1
+  dp_microbatch: last_mb
+tech_param:
+  core:
+    operating_frequency: 1754103715.5382502
+    num_bundles: 40
+    nominal_flop_rate_per_mcu: 128
+    nominal_energy_per_flop: 1.8e-13
+    num_mcu_per_bundle: 4
+    FMA_d1: 8
+    FMA_d2: 4
+    dataflow: best
+    util: 1.0
+  DRAM:
+    size: 8 GB
+    bandwidth: 366774391785.2704
+    dynamic_energy_per_bit: 4.5e-12
+    latency: 100e-9
+    util: 1.0
+  SRAM-L2:
+    size: 4 MB
+    bandwidth: 3487878746309.6626
+    dynamic_energy_per_bit: 130e-15
+    latency: 0
+    util: 1
+  SRAM-L1:
+    size: 5120 KB
+    bandwidth: 9118947666947.477
+    dynamic_energy_per_bit: 130e-15
+    latency: 0
+    util: 1
+  SRAM-R:
+    size: 10 MB
+    bandwidth: 61806200853755.11
+    dynamic_energy_per_bit: 110e-15
+    latency: 0
+    util: 1
+  network:
+    intra_node:
+      latency: 5e-6
+      util: 1
+      bandwidth: 400 Gb
+    inter_node:
+      latency: 5e-6
+      util: 0.96
+      bandwidth: 400 Gb
+memory_hierarchy:
+  l0:
+    type: SRAM-R
+    scope: mcu
+  l1:
+    type: SRAM-L1
+    scope: mcu-bundle
+  l2:
+    type: SRAM-L2
+    scope: global
+  l3:
+    type: DRAM
+    scope: global
+parallelism:
+  pp: 1
+  mb: 1
+  tp: 1
+  tp_sp: false
+  cp: 1
+  train:
+    dp: 1
+    ep: 1
+    tp_ep: true
+  inference:
+    replica_count: 1
+    moe_dp: 1
+network:
+  dimensions:
+  - id: dim0
+    label: device_fabric
+    size: 1
+    topology:
+      type: Ring
+      bandwidth: 400 Gb
+      latency: 5e-6
+      energy_per_bit: 8e-12
+      util: 1.0
+    collective_override: {}
+    parallelisms:
+    - tp
+    - cp
+    - ep
+    - pp
+    - dp
+  overlap:
+    tp_sp_overlap: 0.63
+    tp_overlap: 0.6
+    cp_overlap: 0.0
+execution_backend:
+  model: analytical
+  astra:
+    backend: astra
+    mode: full_astrasim_flattened
+    collectives:
+      all_gather: auto
+      all_reduce: auto
+      reduce_scatter: auto
+      all_to_all: auto
+    sys_options:
+      endpoint_delay: 10
+      active_chunks_per_dimension: 32
+      preferred_dataset_splits: 32
+inference:
+  kvcache_type: hbm_only

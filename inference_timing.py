@@ -15,6 +15,7 @@
 
 """LLM inference prefill time-calculation entry points."""
 
+import copy
 import math
 import os
 from types import SimpleNamespace
@@ -55,6 +56,358 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
     def __init__(self, hw_config, model_config, mode, output_dir: Optional[str] = None):
         super().__init__(hw_config, model_config, mode, output_dir)
         self._raw_model_config = model_config
+
+    # ------------------------------------------------------------------
+    # Project 2: sliding-window attention.
+    #
+    # model_param.attention.window makes some layers LOCAL: they attend to the last
+    # window_size tokens only (the query itself included); the other layers stay GLOBAL.
+    #   decode  - a local layer reads min(context, w) cached tokens  (_window_decode_blocks)
+    #   prefill - a local layer computes only the band of width w    (_window_prefill_blocks)
+    #   memory  - a local layer keeps min(context, w) tokens of K/V  (kv_cache_tokens_by_layer)
+    # Timing goes through helper H4 (one block template per layer kind) and memory
+    # through helper H3. With no window, with every layer global, or while the window
+    # still covers the whole context, nothing below is used and every number is the
+    # dense one.
+    #
+    # Stretch case study, off unless the model YAML has project_param.msa: MiniMax Sparse
+    # Attention (_msa_config). An MSA layer reads only its top-k blocks but keeps the
+    # whole K/V, so it cuts reads, not memory, and pays for an index that picks the blocks.
+    #
+    # Case study, off unless the model YAML has project_param.prefill_chunk: prefill in
+    # chunks (prefill_chunk_passes), the engine-side companion of the rolling KV buffer.
+    # ------------------------------------------------------------------
+    def _attention_window(self):
+        """model_param.attention.window if the model has local layers, else None."""
+        model_cfg = getattr(self._raw_model_config, "model_config", None)
+        window = getattr(getattr(model_cfg, "attention", None), "window", None)
+        if window is None or not any(window.local_layer_mask(self.num_layers)):
+            return None
+        return window
+
+    def local_layer_mask(self) -> List[bool]:
+        """One entry per layer: True where the layer is local (windowed)."""
+        window = self._attention_window()
+        if window is None:
+            return [False] * int(self.num_layers)
+        return window.local_layer_mask(self.num_layers)
+
+    def _msa_config(self) -> Optional[Dict[str, object]]:
+        """project_param.msa (helper H1): MiniMax Sparse Attention, arXiv 2606.13392.
+
+            project_param:
+              msa:
+                block_size: 128   # tokens per block
+                top_k: 16         # blocks a query attends to (its own block is one of them)
+                index_dim: 128    # width of the index key every token keeps for block scoring
+                layers: global    # global: layers that are not local use MSA; all: every layer
+
+        An MSA layer attends to block_size x top_k tokens (its budget) chosen by scoring
+        one shared index key per token. Returns None when the block is absent.
+        """
+        raw = (self.project_param or {}).get("msa")
+        if not raw:
+            return None
+        if not isinstance(raw, dict):
+            raise ValueError("project_param.msa must be a mapping")
+        unknown = sorted(set(raw) - {"block_size", "top_k", "index_dim", "layers"})
+        if unknown:
+            raise ValueError(f"project_param.msa does not support the keys: {', '.join(unknown)}")
+        config = {key: int(raw.get(key, default)) for key, default in
+                  (("block_size", 128), ("top_k", 16), ("index_dim", 128))}
+        if min(config.values()) < 1:
+            raise ValueError("project_param.msa: block_size, top_k and index_dim must be positive")
+        config["layers"] = str(raw.get("layers", "global")).strip().lower()
+        if config["layers"] not in {"global", "all"}:
+            raise ValueError("project_param.msa.layers must be 'global' or 'all'")
+        if str(getattr(self, "attention_type", "mha")).lower() == "mla":
+            raise NotImplementedError("project_param.msa is priced for mha/gqa attention only")
+        config["budget"] = config["block_size"] * config["top_k"]
+        return config
+
+    def layer_attention_kinds(self) -> List[str]:
+        """Attention of every layer: "global", "local" (sliding window) or "msa"."""
+        kinds = ["local" if is_local else "global" for is_local in self.local_layer_mask()]
+        msa = self._msa_config()
+        if msa is not None:
+            if msa["layers"] == "all":
+                kinds = ["msa"] * len(kinds)
+            else:
+                kinds = ["msa" if kind == "global" else kind for kind in kinds]
+        return kinds
+
+    def _attention_reach(self, kind: str) -> Optional[int]:
+        """Keys a query of this kind of layer attends to at most (None: the whole context)."""
+        if kind == "local":
+            return int(self._attention_window().window_size)
+        if kind == "msa":
+            return int(self._msa_config()["budget"])
+        return None
+
+    def kv_cache_tokens_by_layer(self, context_tokens: int) -> List[int]:
+        """Tokens of K/V each layer keeps at this context. A local layer keeps the last
+        window_size tokens; a global or MSA layer keeps the whole context."""
+        context_tokens = int(context_tokens)
+        return [
+            min(context_tokens, self._attention_reach("local")) if kind == "local" else context_tokens
+            for kind in self.layer_attention_kinds()
+        ]
+
+    def kv_read_tokens_by_layer(self, context_tokens: int) -> List[int]:
+        """Tokens of K/V each layer reads in one decode step at this context."""
+        context_tokens = int(context_tokens)
+        return [
+            context_tokens if kind == "global" else min(context_tokens, self._attention_reach(kind))
+            for kind in self.layer_attention_kinds()
+        ]
+
+    def kv_index_bytes_by_layer(self, context_tokens: int, batch_size: int) -> List[float]:
+        """Bytes of MSA index keys each layer keeps (and scans in a decode step): one key of
+        index_dim values per token, in the KV-cache precision. Zero for other layers."""
+        msa = self._msa_config()
+        per_layer = 0.0
+        if msa is not None:
+            per_layer = float(batch_size) * int(context_tokens) * msa["index_dim"] * float(self.precision.kv_cache)
+        return [per_layer if kind == "msa" else 0.0 for kind in self.layer_attention_kinds()]
+
+    def prefill_attention_key_len(self, seq_len: int) -> Optional[int]:
+        """Keys per query of the widest attention any layer runs in prefill.
+
+        None means the full prompt (some layer is global). Only a model with no global
+        layer never builds a seq_len x seq_len attention.
+        """
+        kinds = set(self.layer_attention_kinds())
+        if "global" in kinds:
+            return None
+        widest = max(self._attention_reach(kind) for kind in kinds)
+        return None if widest >= int(seq_len) else widest
+
+    def prefill_logits_last_only(self) -> bool:
+        """Case-study switch project_param.prefill_logits (helper H1).
+
+        "all" (default) is RAPID-LLM's own prefill: the output head runs on every
+        prompt token. "last" runs it on the last prompt token of each sequence only,
+        which is all a serving engine needs to start decoding. It changes the prefill
+        output-head time and the size of the logits buffer, nothing else.
+        """
+        value = str((self.project_param or {}).get("prefill_logits", "all")).strip().lower()
+        if value not in {"all", "last"}:
+            raise ValueError(f"project_param.prefill_logits must be 'all' or 'last' (got {value!r})")
+        return value == "last"
+
+    # The calculator of one pass of a chunked prefill carries these two values (set by
+    # _prefill_pass_calculator). On every other calculator they keep these defaults.
+    prefill_offset = 0  # prompt tokens already in the KV cache when the pass starts
+    prefill_pass_skips_head = False  # True on a pass that runs no output head
+
+    def prefill_chunk_passes(self, prefill_len: int) -> List[Tuple[int, int]]:
+        """Case-study switch project_param.prefill_chunk (helper H1): prefill in chunks.
+
+            project_param:
+              prefill_chunk: 1024   # prompt tokens per prefill pass
+
+        A serving engine need not push a whole prompt through the model at once. It can
+        run it in passes of prefill_chunk tokens (Mistral 7B, "Pre-fill and chunking";
+        vLLM and llama.cpp do it too): each pass attends to the KV cache of the earlier
+        passes and to itself, so only one chunk of activations is alive at a time.
+        Returns (tokens already cached, tokens in the pass) for every pass, or [] when
+        prefill is a single pass: the key is absent (the default) or one chunk covers
+        the prompt.
+        """
+        chunk = (self.project_param or {}).get("prefill_chunk")
+        if chunk is None:
+            return []
+        if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk < 1:
+            raise ValueError(f"project_param.prefill_chunk must be a positive integer (got {chunk!r})")
+        prefill_len = int(prefill_len)
+        if chunk >= prefill_len:
+            return []
+        if not self.flash_attention or str(getattr(self, "attention_type", "mha")).lower() == "mla":
+            raise NotImplementedError("project_param.prefill_chunk is priced for FlashAttention with mha/gqa attention")
+        if self._msa_config() is not None:
+            raise NotImplementedError("project_param.prefill_chunk and project_param.msa are not priced together")
+        if max(1, int(self.cp)) > 1:
+            raise NotImplementedError("project_param.prefill_chunk is priced without context parallelism (cp = 1)")
+        return [(start, min(chunk, prefill_len - start)) for start in range(0, prefill_len, chunk)]
+
+    def _prefill_pass_calculator(self, offset: int, tokens: int, *, last: bool) -> "TimeCalculationLLMInference":
+        """The calculator of one pass of a chunked prefill: `tokens` prompt tokens that
+        follow `offset` tokens already in the KV cache.
+
+        It is this model with a prompt of `tokens` and no decode, so the pass goes through
+        RAPID-LLM's own prefill. The offset changes two things there: the attention of the
+        pass also covers the cached tokens (a global layer all of them, a local layer the
+        last w), and the KV cache holds them while the pass runs.
+        """
+        config = copy.deepcopy(self._raw_model_config)
+        config.model_config.seq_len = int(tokens)
+        config.model_config.decode_len = 0
+        config.project_param = {
+            key: value for key, value in (config.project_param or {}).items() if key != "prefill_chunk"
+        }
+        calculator = type(self)(self.hw_config, config, self.mode, output_dir=self.output_dir)
+        calculator.prefill_offset = int(offset)
+        calculator.prefill_pass_skips_head = self.prefill_logits_last_only() and not last
+        return calculator
+
+    def chunked_prefill(self, prefill_len: int, *, peak_only: bool = False) -> Tuple[float, float, float]:
+        """Prefill in the passes of prefill_chunk_passes: (seconds, energy, peak memory in GiB).
+
+        Time and energy add up over the passes; the peak is the largest pass peak. A pass
+        holds the weights, the KV cache up to its last token and the activations of its
+        own tokens, so among passes of equal length the last one peaks highest. peak_only
+        prices just that pass and the final (possibly shorter) one, and returns no time.
+        """
+        passes = self.prefill_chunk_passes(prefill_len)
+        final = len(passes) - 1
+        wanted = list(range(len(passes)))
+        if peak_only:
+            last_full = max(index for index, (_, tokens) in enumerate(passes) if tokens == passes[0][1])
+            wanted = sorted({last_full, final})
+        total_time, total_energy, peak_gb = 0.0, 0.0, 0.0
+        for index in wanted:
+            offset, tokens = passes[index]
+            calculator = self._prefill_pass_calculator(offset, tokens, last=index == final)
+            seconds, energy = calculator.calc_time()
+            total_time += seconds
+            total_energy += energy
+            peak_gb = max(peak_gb, calculator.memory_prefill_peak_gb)
+        if peak_only:
+            return 0.0, 0.0, peak_gb
+        return total_time, total_energy, peak_gb
+
+    def _window_layer_block_kinds(self, context_tokens: Optional[int] = None) -> Tuple[str, ...]:
+        """Helper H4 kind of every layer.
+
+        Global layers use the two built-in templates ("dense", "moe"). A local layer is
+        "local" (dense feed-forward) or "local_moe" (MoE feed-forward), an MSA layer "msa"
+        or "msa_moe". With context_tokens given, a local layer whose window covers that
+        context is named like a global one, because it costs the same.
+        """
+        moe_mask = list(getattr(self, "moe_layer_mask", []) or [])
+        kinds = []
+        for idx, attention in enumerate(self.layer_attention_kinds()):
+            is_moe = bool(self.use_moe and idx < len(moe_mask) and moe_mask[idx])
+            covered = context_tokens is not None and attention == "local"
+            if covered and self._attention_reach("local") >= int(context_tokens):
+                attention = "global"
+            if attention == "global":
+                kinds.append("moe" if is_moe else "dense")
+            else:
+                kinds.append(f"{attention}_moe" if is_moe else attention)
+        return tuple(kinds)
+
+    def _msa_decode_index_time(self, msa: Dict[str, object], batch_size: int, context_tokens: int) -> float:
+        """Index cost of one MSA layer in one decode step: the index query of every KV group
+        scores the index keys of the whole context (a scan of context x index_dim values)."""
+        index_gemm = (int(batch_size), int(self.kv_heads), int(msa["index_dim"]), int(context_tokens))
+        index_time, reduction, _size, _flops, _mem = self.parallelism_gemm_forward(
+            index_gemm, "decode_msa_index_f", gemm_type=GemmType.ATTENTION_SCORE, decode=True
+        )
+        return index_time + reduction
+
+    def _msa_prefill_index_time(self, msa: Dict[str, object], batch_size: int, seq_len: int) -> float:
+        """Index cost of one MSA layer in prefill: every KV group scores the index keys over
+        the causal triangle (tile by tile, like the attention scores), then one pass over
+        the (query, block) scores picks the top-k blocks."""
+        tile = int(self.attention_tile_size or 128)
+        rows = math.ceil(int(seq_len) / tile)
+        tiles = rows * (rows + 1) // 2
+        per_tile = self.get_gemm_time(
+            tile, int(msa["index_dim"]), tile, "msa_index_score_f",
+            read_bytes_l2=tile * int(msa["index_dim"]) * self.precision.activations,
+            flashattn_enable=True, flash_util=self._flash_utilization(banded=False),
+        )[0]
+        groups = batch_size * self.kv_heads / max(1, self.tp)
+        score_time = per_tile * tiles * groups + self.O
+        blocks = math.ceil(int(seq_len) / int(msa["block_size"]))
+        score_values = int(seq_len) * blocks / 2.0 * groups  # causal half of (query, block) pairs
+        topk_time = self.roofline(0, int(8 * score_values), "msa_topk", mem_level=self.num_levels - 1) + self.O
+        return score_time + topk_time
+
+    def _window_decode_blocks(self, *, batch_size: int, total_seq_len: int, query_tokens: int = 1):
+        """Helper H4 inputs for one decode step at a context of total_seq_len tokens.
+
+        A local layer is the usual decode block priced at a context of
+        min(total_seq_len, w): its attention reads only the last w cached tokens. All
+        other operations of the block see one new token and do not change. An MSA layer
+        is the block at min(total_seq_len, budget) plus its index scan.
+        Returns (block_timings_by_kind, layer_block_kinds), or (None, ()) when every
+        layer costs what a global layer costs at this context.
+        """
+        layer_block_kinds = self._window_layer_block_kinds(total_seq_len)
+        special = sorted(set(layer_block_kinds) - {"dense", "moe"})
+        if not special:
+            return None, ()
+        msa = self._msa_config()
+        block_timings_by_kind = {}
+        for kind in special:
+            attention = kind.split("_")[0]
+            timings, breakdown = self._build_decode_transformer_results(
+                batch_size=batch_size,
+                total_seq_len=min(int(total_seq_len), self._attention_reach(attention)),
+                use_moe_layer=kind.endswith("_moe"),
+                gemm_shapes=None,
+                query_tokens=query_tokens,
+            )
+            if attention == "msa":
+                breakdown = dict(breakdown)
+                breakdown["transformer_time_f"] += self._msa_decode_index_time(msa, batch_size, total_seq_len)
+            block_timings_by_kind[kind] = (timings, breakdown)
+        return block_timings_by_kind, layer_block_kinds
+
+    def _window_prefill_blocks(
+        self,
+        *,
+        batch_size: int,
+        vocab_size: int,
+        hidden_dim: int,
+        prefill_len: int,
+        num_heads: int,
+        kv_heads: int,
+        intermediate_size: int,
+        num_SMs: int,
+    ):
+        """Helper H4 inputs for prefill.
+
+        A local layer is the usual prefill block with attention restricted to the band
+        of width w (flash_attention_kernel_forward counts only the band's tiles; without
+        FlashAttention the attention GEMMs cover prefill_len queries x w keys). An MSA
+        layer is priced as a band as wide as its budget, plus its index scoring.
+        Returns (block_timings_by_kind, layer_block_kinds), or (None, ()) when every
+        layer costs what a global layer costs for this prompt.
+        """
+        # prefill_offset is 0 except on one pass of a chunked prefill (case study), whose
+        # queries start after that many cached tokens.
+        context = int(prefill_len) + int(self.prefill_offset)
+        layer_block_kinds = self._window_layer_block_kinds(context)
+        special = sorted(set(layer_block_kinds) - {"dense", "moe"})
+        if not special:
+            return None, ()
+        msa = self._msa_config()
+        block_timings_by_kind = {}
+        for kind in special:
+            attention = kind.split("_")[0]
+            use_moe_layer = kind.endswith("_moe")
+            reach = self._attention_reach(attention)
+            timings, breakdown = self.compute_all_gemm_and_node_times(
+                batch_size,
+                vocab_size,
+                hidden_dim,
+                prefill_len,
+                num_heads,
+                kv_heads,
+                self.moe_intermediate_size if use_moe_layer else intermediate_size,
+                num_SMs,
+                use_moe_override=use_moe_layer,
+                attention_window=reach if reach < context else None,
+                attention_offset=self.prefill_offset,
+            )
+            if attention == "msa":
+                breakdown = dict(breakdown)
+                breakdown["transformer_time_f"] += self._msa_prefill_index_time(msa, batch_size, prefill_len)
+            block_timings_by_kind[kind] = (timings, breakdown)
+        return block_timings_by_kind, layer_block_kinds
 
     def _build_decode_transformer_results(
         self,
@@ -654,6 +1007,13 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                     sort_keys=True,
                 )
 
+        # Project 2 (helper H4): local layers read at most window_size cached tokens.
+        block_timings_by_kind, layer_block_kinds = self._window_decode_blocks(
+            batch_size=batch_size,
+            total_seq_len=total_seq_len,
+            query_tokens=query_tokens,
+        )
+
         return self._prepare_execution_graphs(
             node_breakdown=node_breakdown,
             transformer_timings=transformer_timings,
@@ -667,8 +1027,8 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             include_pipeline_backward=False,
             include_transformer_backward=False,
             gemm_shapes=decode_gemm_shapes_moe if self.use_moe else decode_gemm_shapes_dense,
-            block_timings_by_kind=None,  # helper H4: extra layer kinds (Project 2)
-            layer_block_kinds=(),
+            block_timings_by_kind=block_timings_by_kind,
+            layer_block_kinds=layer_block_kinds,
         ), energy
     
     def calc_energy(self, transformer_timings: Dict[str, OperationTiming], cross_layer_comm) -> float:
@@ -755,6 +1115,15 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             self.transformer_backward_root_moe = None
             self.transformer_analytical_time_forward = None
             self.transformer_analytical_time_backward = None
+        elif self.prefill_chunk_passes(prefill_len):
+            # Project 2 case study (project_param.prefill_chunk): prefill in several passes,
+            # each priced by its own calculator, so no prefill graph is kept on this one.
+            total_time, total_energy, prefill_peak_gb = self.chunked_prefill(prefill_len)
+            for name in ("pipeline_graph", "pipeline_root", "pipeline_interconnect", "transformer_graph",
+                         "transformer_forward_root", "transformer_backward_root", "transformer_graph_moe",
+                         "transformer_forward_root_moe", "transformer_backward_root_moe",
+                         "transformer_analytical_time_forward", "transformer_analytical_time_backward"):
+                setattr(self, name, None)
         else:
             num_SMs = self.hw_config.tech_config.core.num_bundles
             transformer_timings, node_breakdown = self.compute_all_gemm_and_node_times(
@@ -767,6 +1136,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 intermediate_size,
                 num_SMs,
                 use_moe_override=False,
+                attention_offset=self.prefill_offset,  # 0 unless this is one pass of a chunked prefill
             )
             moe_transformer_timings = None
             moe_node_breakdown = None
@@ -781,6 +1151,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                     self.moe_intermediate_size,
                     num_SMs,
                     use_moe_override=True,
+                    attention_offset=self.prefill_offset,
                 )
 
             output_act_bytes = batch_size * prefill_len * hidden_dim * self.precision_bytes
@@ -803,6 +1174,18 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             )
             if getattr(self, "disable_kv_cache", False):
                 token_bytes = 0.0
+
+            # Project 2 (helper H4): local layers compute only the band of width w.
+            block_timings_by_kind, layer_block_kinds = self._window_prefill_blocks(
+                batch_size=batch_size,
+                vocab_size=vocab_size,
+                hidden_dim=hidden_dim,
+                prefill_len=prefill_len,
+                num_heads=num_heads,
+                kv_heads=kv_heads,
+                intermediate_size=intermediate_size,
+                num_SMs=num_SMs,
+            )
 
             (
                 pipeline_graph,
@@ -828,8 +1211,8 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 vocab_size=vocab_size,
                 include_pipeline_backward=False,
                 include_transformer_backward=False,
-                block_timings_by_kind=None,  # helper H4: extra layer kinds (Project 2)
-                layer_block_kinds=(),
+                block_timings_by_kind=block_timings_by_kind,
+                layer_block_kinds=layer_block_kinds,
             )
 
             self.pipeline_graph = pipeline_graph
@@ -874,7 +1257,8 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 mode="inference",
                 batch_size=batch_size,
                 seq_len=prefill_len,
-                kv_cache_tokens=0 if getattr(self, "disable_kv_cache", False) else prefill_len,
+                # prefill_offset: tokens cached by earlier passes of a chunked prefill (else 0)
+                kv_cache_tokens=0 if getattr(self, "disable_kv_cache", False) else prefill_len + self.prefill_offset,
             )
             prefill_root = dispatcher.build_flattened_root_for_memory()
             _, prefill_peak_gb = mem_estimator.simulate_peak(
@@ -950,6 +1334,8 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
 
         max_peak_gb = max(prefill_peak_gb, decode_peak_gb)
         self.memory_peak_gb = max_peak_gb
+        self.memory_prefill_peak_gb = prefill_peak_gb  # the two parts of the peak, for reporting
+        self.memory_decode_peak_gb = decode_peak_gb
 
         hardware_mem_bytes = getattr(self.DRAM, "size", None)
         if hardware_mem_bytes is None and hasattr(self.hw_config, "tech_config"):
@@ -1086,6 +1472,39 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         decode_fetch_bytes = token_bytes * num_layers * (
             decode_len * (prefill_len + self.seq_len) // 2
         )
+        kv_resident_bytes_dense = token_bytes * self.seq_len * num_layers
+        kv_resident_bytes = kv_resident_bytes_dense
+
+        # Project 2: per-layer KV accounting when some layers are local or MSA. A local
+        # layer keeps (after prefill) and reads (in each decode step) at most window_size
+        # tokens; an MSA layer keeps everything, reads its budget and scans its index
+        # keys. Every layer still writes the K/V of each new token (a local layer
+        # overwrites its oldest entry), so decode_store_bytes does not change.
+        window = self._attention_window()
+        layer_kinds = self.layer_attention_kinds()
+        local_layers = layer_kinds.count("local")
+        msa_layers = layer_kinds.count("msa")
+        msa_index_bytes = 0.0
+        if local_layers or msa_layers:
+            kv_batch = self._effective_transformer_batch()
+            fetch_tokens = 0
+            for kind in layer_kinds:
+                if kind == "global":
+                    fetch_tokens += decode_len * (prefill_len + self.seq_len) // 2
+                else:
+                    reach = self._attention_reach(kind)
+                    fetch_tokens += sum(min(prefill_len + step + 1, reach) for step in range(decode_len))
+            fetch_index_bytes = 0.0
+            if msa_layers:
+                fetch_index_bytes = sum(
+                    sum(self.kv_index_bytes_by_layer(prefill_len + step + 1, kv_batch)) for step in range(decode_len)
+                )
+                msa_index_bytes = sum(self.kv_index_bytes_by_layer(self.seq_len, kv_batch))
+            prefill_store_bytes = token_bytes * sum(self.kv_cache_tokens_by_layer(prefill_len)) + sum(
+                self.kv_index_bytes_by_layer(prefill_len, kv_batch)
+            )
+            decode_fetch_bytes = token_bytes * fetch_tokens + fetch_index_bytes
+            kv_resident_bytes = token_bytes * sum(self.kv_cache_tokens_by_layer(self.seq_len)) + msa_index_bytes
 
         def _to_gib(byte_val: int) -> str:
             gib_val = byte_val / (1024 ** 3)
@@ -1111,7 +1530,18 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 f"decode_store={_to_gib(decode_store_bytes)}, "
                 f"decode_fetch={_to_gib(decode_fetch_bytes)}"
             )
-        
+            if local_layers or msa_layers:
+                parts = []
+                if local_layers:
+                    parts.append(f"{local_layers} of {num_layers} layers are local (w={int(window.window_size)})")
+                if msa_layers:
+                    parts.append(f"{msa_layers} of {num_layers} layers use MSA "
+                                 f"(budget {self._attention_reach('msa')} tokens)")
+                print(
+                    f"[kv-cache] sliding window: {', '.join(parts)}; KV held at the end of decode="
+                    f"{_to_gib(kv_resident_bytes)} (every layer global: {_to_gib(kv_resident_bytes_dense)})"
+                )
+
         total_energy = prefill_energy + decode_energy
         prefill_denom = self._effective_transformer_batch() * prefill_len
         decode_denom = self._effective_transformer_batch() * decode_len
@@ -1135,6 +1565,17 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             "kv_cache_decode_store_bytes": decode_store_bytes,
             "kv_cache_decode_fetch_bytes": decode_fetch_bytes,
             "decode_tokens_per_s": decode_rates,
+            # Project 2 reporting: KV bytes held at the end of decode (per-layer windows
+            # applied), the number of local layers, and the priced decode steps as
+            # (step, context tokens, seconds).
+            "kv_cache_resident_bytes": kv_resident_bytes,
+            "local_layers": local_layers,
+            "msa_layers": msa_layers,
+            "msa_index_bytes": msa_index_bytes,
+            "decode_samples": [
+                (sample.step_id, sample.current_seq_len, sample.execution_time)
+                for sample in (decode_samples or [])
+            ],
         }
 
     @staticmethod

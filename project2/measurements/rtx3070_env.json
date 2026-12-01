@@ -1,0 +1,19 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3070 Laptop GPU",
+  "sms": 40,
+  "mem_gib": 7.99951171875,
+  "torch": "2.13.0+cu126",
+  "cuda": "12.6",
+  "chunk": 256,
+  "shape": {
+    "layers": 26,
+    "hidden": 1152,
+    "heads": 4,
+    "kv_heads": 1,
+    "head_dim": 256,
+    "ffn": 6912,
+    "vocab": 262144,
+    "window": 512,
+    "local_per_global": 5
+  }
+}

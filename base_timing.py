@@ -632,7 +632,8 @@ class TimeCalculation:
         return max_time
     
     def get_gemm_time(self, dim1, dim2, dim3, name="", 
-                    flashattn_enable=False, disable_overhead=False, read_bytes_l2=0, write_bytes_l2=0, original=False):
+                    flashattn_enable=False, disable_overhead=False, read_bytes_l2=0, write_bytes_l2=0, original=False,
+                    flash_util=None):
         # Streaming best selection to avoid building large dicts
         best_time = float("inf")
         best_choice = None  # type: Optional[tuple]
@@ -670,6 +671,8 @@ class TimeCalculation:
 
             if flashattn_enable:
                 sm_util = 0.25 # assume 25% SM utilization for FlashAttention (Dao, 2023)
+                if flash_util is not None:  # Project 2 case study: a measured utilization instead
+                    sm_util = float(flash_util)
             else:
                 sm_util = 1
                 gemm_waves = self.mem_layer[1].calc_waves_per_sm(dim1, dim2, dim3, gemm.l2_M, gemm.l2_K, gemm.l2_N)

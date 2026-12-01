@@ -1,0 +1,24 @@
+dataset,id,gpu,model,setting,metric,value,unit,kind,source,notes
+V1b_gemma3_report,kv_over_weights_global_only_32k,n/a,gemma-3 (report Fig.5),"32K context; global-only",kv_memory_overhead,60,%,reported,https://arxiv.org/html/2503.19786,"text: 'global only' configuration results in a memory overhead of 60%"
+V1b_gemma3_report,kv_over_weights_hybrid_32k,n/a,gemma-3 (report Fig.5),"32K context; 1:3 local:global; sw=1024",kv_memory_overhead_max,15,%,reported,https://arxiv.org/html/2503.19786,"text: reduced to less than 15% with 1:3 and sliding windows of 1024"
+V2_flashmask,causal_8k,A100-SXM-80GB,attention kernel only,"BF16; hidden 4096 = 32 heads x 128; total tokens 128K -> batch 16",fwd_time_causal,39.01,ms,measured,https://arxiv.org/html/2410.01359,FlashMask kernel; FLOPs counted at 128x128 tiles
+V2_flashmask,causal_32k,A100-SXM-80GB,attention kernel only,"BF16; 32x128; batch 4",fwd_time_causal,153.25,ms,measured,https://arxiv.org/html/2410.01359,calibration point (fit flash_util here only)
+V2_flashmask,causal_128k,A100-SXM-80GB,attention kernel only,"BF16; 32x128; batch 1",fwd_time_causal,631.12,ms,measured,https://arxiv.org/html/2410.01359,
+V2_flashmask,sw_8k,A100-SXM-80GB,attention kernel only,"BF16; 32x128; batch 16; window not stated (block sparsity 0.92 -> w~N/16=512 inferred)",fwd_time_sliding_window,8.83,ms,measured,https://arxiv.org/html/2410.01359,window inferred by us
+V2_flashmask,sw_32k,A100-SXM-80GB,attention kernel only,"BF16; 32x128; batch 4; window inferred ~2048",fwd_time_sliding_window,28.50,ms,measured,https://arxiv.org/html/2410.01359,window inferred by us
+V2_flashmask,sw_128k,A100-SXM-80GB,attention kernel only,"BF16; 32x128; batch 1; window inferred ~8192",fwd_time_sliding_window,105.78,ms,measured,https://arxiv.org/html/2410.01359,window inferred by us
+V3_moa_dense,maxbatch_4k,A100-80GB,vicuna-7b (Llama-2-7B shape),"vLLM dense; 4K context",max_batch,30,seqs,measured,https://arxiv.org/html/2406.14909,
+V3_moa_dense,throughput_4k,A100-80GB,vicuna-7b (Llama-2-7B shape),"vLLM dense; 4K context",decode_throughput,628.8,tok/s,measured,https://arxiv.org/html/2406.14909,
+V3_moa_dense,maxbatch_8k,A100-80GB,vicuna-7b (Llama-2-7B shape),"vLLM dense; 8K context",max_batch,15,seqs,measured,https://arxiv.org/html/2406.14909,
+V3_moa_dense,throughput_8k,A100-80GB,vicuna-7b (Llama-2-7B shape),"vLLM dense; 8K context",decode_throughput,323.0,tok/s,measured,https://arxiv.org/html/2406.14909,
+V3_moa_dense,maxbatch_16k,A100-80GB,vicuna-7b (Llama-2-7B shape),"vLLM dense; 16K context",max_batch,8,seqs,measured,https://arxiv.org/html/2406.14909,
+V3_moa_dense,throughput_16k,A100-80GB,vicuna-7b (Llama-2-7B shape),"vLLM dense; 16K context",decode_throughput,145.5,tok/s,measured,https://arxiv.org/html/2406.14909,
+V6_msa_paper,flops_reduction_1m,H800,MSA 109B MoE (64q/4kv heads; d_h 128),"1M context; attention only",flops_reduction,28.4,x,reported,https://arxiv.org/html/2606.13392v1,block 128; top-k 16; d_idx 128
+V6_msa_paper,prefill_speedup_1m,H800,MSA 109B MoE,"1M context; attention only",prefill_speedup,14.2,x,measured,https://arxiv.org/html/2606.13392v1,
+V6_msa_paper,decode_speedup_1m,H800,MSA 109B MoE,"1M context; attention only",decode_speedup,7.6,x,measured,https://arxiv.org/html/2606.13392v1,our read-bytes formula predicts ~7.9x
+V1c_gemma3_table3,weights_4b,n/a,gemma-3-4b (report Table 3),"raw bf16 checkpoint",weights_memory,8.0,GB,reported,https://arxiv.org/html/2503.19786,"Table 3, row 4B, column bf16"
+V1c_gemma3_table3,kv_32k_4b,n/a,gemma-3-4b (report Table 3),"32,768 context; +KV 12.7 GB minus weights 8.0 GB",kv_cache_memory,4.7,GB,reported,https://arxiv.org/html/2503.19786,"same 4.7 GB in every weight format of the table"
+V1c_gemma3_table3,kv_32k_12b,n/a,gemma-3-12b (report Table 3),"32,768 context; +KV 38.9 GB minus weights 24.0 GB",kv_cache_memory,14.9,GB,reported,https://arxiv.org/html/2503.19786,
+V1c_gemma3_table3,kv_32k_27b,n/a,gemma-3-27b (report Table 3),"32,768 context; +KV 72.7 GB minus weights 54.0 GB",kv_cache_memory,18.7,GB,reported,https://arxiv.org/html/2503.19786,
+V7_mistral7b,cache_reduction_32k,n/a,mistral-7b,"32K tokens; W = 4096; rolling buffer cache",cache_memory_reduction,8,x,reported,https://arxiv.org/abs/2310.06825,"text: 'On a sequence length of 32k tokens, this reduces the cache memory usage by 8x'"
+V7_mistral7b,attention_speedup_16k,n/a,mistral-7b,"16K tokens; W = 4096; FlashAttention and xFormers with the window",attention_speedup,2,x,reported,https://arxiv.org/abs/2310.06825,"text: 'yield a 2x speed improvement over a vanilla attention baseline'"

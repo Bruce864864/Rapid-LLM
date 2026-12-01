@@ -1158,9 +1158,32 @@ class TimeCalculationLLM(TimeCalculation):
         )
         return reduction_time
 
-    def flash_attention_kernel_forward(self, batch_size, hidden_dim, seq_len, num_heads, kv_heads, num_SMs) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
-        """Return time for flash attention kernel."""
+    def _flash_utilization(self, banded: bool) -> Optional[float]:
+        """Case-study switch (helper H1): project_param.flash_utilization replaces the fixed
+        25% utilization of FlashAttention tiles; flash_utilization_band, if given, applies to
+        the band kernel of a local layer. None (the default) keeps RAPID-LLM's 25%."""
+        params = getattr(self, "project_param", None) or {}
+        value = params.get("flash_utilization")
+        if banded and params.get("flash_utilization_band") is not None:
+            value = params.get("flash_utilization_band")
+        if value is None:
+            return None
+        value = float(value)
+        if not 0.0 < value <= 1.0:
+            raise ValueError(f"project_param.flash_utilization values must be in (0, 1] (got {value})")
+        return value
+
+    def flash_attention_kernel_forward(self, batch_size, hidden_dim, seq_len, num_heads, kv_heads, num_SMs, attention_window: Optional[int] = None, attention_offset: int = 0) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
+        """Return time for flash attention kernel.
+
+        attention_window (Project 2): for a local (sliding-window) layer, the number of
+        keys a query attends to, itself included. None prices the full causal triangle.
+        attention_offset (Project 2 case study, prefill in chunks): tokens that are already
+        in the KV cache when these seq_len queries run. The queries then sit at positions
+        offset .. offset + seq_len - 1 and also attend to the cached keys before them.
+        """
         
+        offset = int(attention_offset or 0)
         shard_seq = math.ceil(seq_len / max(1, self.cp)) 
         head_dim = getattr(self, "head_dim", None)
         if head_dim is None:
@@ -1170,7 +1193,7 @@ class TimeCalculationLLM(TimeCalculation):
         Bc = self.attention_tile_size # kv tile size
         Br = min(Bc, d) # q tile size
         Tr = math.ceil(shard_seq / Br) #number of q tiles
-        Tc =  math.ceil(shard_seq / Bc) #number of kv tiles
+        Tc =  math.ceil((offset + shard_seq) / Bc) #number of kv tiles (offset is 0 unless prefill runs in chunks)
 
         # For LLM (causal) flash-attn, skip tiles that are strictly above the diagonal (upper triangular).
         # We still count full work for diagonal tiles; we do not model any fine-grained masking within a tile.
@@ -1178,13 +1201,20 @@ class TimeCalculationLLM(TimeCalculation):
         if causal:
             active_tiles = 0
             for r in range(Tr):
-                max_q = (r + 1) * Br - 1
+                max_q = offset + (r + 1) * Br - 1
                 max_c = max_q // Bc
                 if max_c < 0:
                     continue
                 if max_c >= Tc:
                     max_c = Tc - 1
-                active_tiles += max_c + 1
+                # Project 2: a local layer computes only the band of width w. Query q
+                # attends to keys q - w + 1 .. q, so the first key any query of q tile r
+                # needs is r*Br - w + 1; the kv tiles to its left are skipped as well.
+                # Tiles cut by the band edge count in full, like the diagonal tiles above.
+                min_c = 0
+                if attention_window is not None:
+                    min_c = max(0, offset + r * Br - int(attention_window) + 1) // Bc
+                active_tiles += max_c - min_c + 1
         else:
             active_tiles = Tc * Tr
 
@@ -1198,7 +1228,8 @@ class TimeCalculationLLM(TimeCalculation):
         
         # attention score gemm
         load_q_bytes = Br * d * self.precision.activations #load query for one tile assuming k is already in shared memory
-        attn_score_time_per_tile = self.get_gemm_time(Br, d, Bc, "attention_score_f",read_bytes_l2=load_q_bytes, flashattn_enable=True)[0] 
+        flash_util = self._flash_utilization(banded=attention_window is not None and int(attention_window) < offset + shard_seq)
+        attn_score_time_per_tile = self.get_gemm_time(Br, d, Bc, "attention_score_f",read_bytes_l2=load_q_bytes, flashattn_enable=True, flash_util=flash_util)[0]
         attn_score_time = attn_score_time_per_tile * active_tiles #attention score gemm time for one head
 
         # Softmax time
@@ -1208,7 +1239,7 @@ class TimeCalculationLLM(TimeCalculation):
         
         # attention output gemm
         output_bytes = Br * d * self.precision.activations #load value for one tile S is already in shared memory
-        attn_output_time_per_tile = self.get_gemm_time(Br, Bc, d, "attention_output", read_bytes_l2=output_bytes, write_bytes_l2=output_bytes, flashattn_enable=True)[0] 
+        attn_output_time_per_tile = self.get_gemm_time(Br, Bc, d, "attention_output", read_bytes_l2=output_bytes, write_bytes_l2=output_bytes, flashattn_enable=True, flash_util=flash_util)[0] 
         attn_output_time = attn_output_time_per_tile * active_tiles #attention output gemm time for one head
         
         
@@ -1218,7 +1249,16 @@ class TimeCalculationLLM(TimeCalculation):
         attn_output_time *= batch_size * num_heads / max(1, self.tp)
         attn_output_time += self.O
 
-        attention_forward_gemm_time = initial_load_time + attn_score_time + attn_scale_softmax_time + attn_output_time
+        # Project 2 case study (prefill in chunks): the K/V of earlier chunks are in the KV
+        # cache, so a later pass reads the part it attends to from HBM once more. A global
+        # layer reads all cached tokens, a local layer the w - 1 before its first query.
+        cached_kv_read_time = 0.0
+        if offset > 0:
+            cached_tokens = offset if attention_window is None else min(offset, int(attention_window) - 1)
+            cached_kv_bytes = batch_size * cached_tokens * 2 * kv_heads * d * self.precision.kv_cache / max(1, self.tp)
+            cached_kv_read_time = self.roofline(0, cached_kv_bytes, "flash_attention_cached_kv_read", mem_level=self.num_levels - 1)
+
+        attention_forward_gemm_time = initial_load_time + attn_score_time + attn_scale_softmax_time + attn_output_time + cached_kv_read_time
         attention_forward_time = attention_forward_gemm_time + attention_forward_reduction_time
 
         # HBM traffic consists of only reading Q, K, V once and writing output once
@@ -3724,8 +3764,17 @@ class TimeCalculationLLM(TimeCalculation):
         intermediate_size,
         num_SMs,
         use_moe_override: Optional[bool] = None,
+        attention_window: Optional[int] = None,
+        attention_offset: int = 0,
     ):
-        """Compute latency for all GEMM operations and node breakdown times."""
+        """Compute latency for all GEMM operations and node breakdown times.
+
+        attention_window (Project 2): price the block as a local (sliding-window) layer
+        whose queries attend to at most that many keys. Only the attention operation
+        changes; None is the usual global layer.
+        attention_offset (Project 2 case study, prefill in chunks): tokens already in the
+        KV cache when this pass of seq_len tokens runs; 0 is the usual single pass.
+        """
 
         use_moe_layer = self.use_moe if use_moe_override is None else bool(use_moe_override)
         gemm_ctx = self
@@ -3763,6 +3812,7 @@ class TimeCalculationLLM(TimeCalculation):
             kv_heads,
             intermediate_size,
             vocab_size,
+            key_len=attention_window,  # Project 2: keys per query when FlashAttention is off
         )
 
         gemm_qkv_proj = gemm_shapes["qkv_proj"]
@@ -3772,8 +3822,17 @@ class TimeCalculationLLM(TimeCalculation):
         gemm_ffn1 = gemm_shapes["ffn1"]
         gemm_ffn2 = gemm_shapes["ffn2"]
         gemm_linear = gemm_shapes["linear"]
+        # Project 2 case study (project_param.prefill_logits: last, inference only): the
+        # output head runs on the last prompt token of each sequence. Off by default.
+        prefill_logits_last = getattr(self, "prefill_logits_last_only", None)
+        if callable(prefill_logits_last) and prefill_logits_last():
+            gemm_linear = llm_util.reshape_gemm_to_3d((batch_size, 1, hidden_dim, vocab_size))
         gemm_router = gemm_shapes["router"]
         mla_attention = self.attention_type == "mla"
+        if mla_attention and attention_window is not None:
+            raise NotImplementedError("attention_window is priced for mha/gqa attention only")
+        if attention_offset and (mla_attention or not self.flash_attention):
+            raise NotImplementedError("attention_offset (prefill in chunks) is priced for FlashAttention with mha/gqa only")
         mla_include_backward = str(
             getattr(
                 self,
@@ -3948,6 +4007,8 @@ class TimeCalculationLLM(TimeCalculation):
                 num_heads,
                 kv_heads,
                 num_SMs,
+                attention_window=attention_window,
+                attention_offset=attention_offset,
             )
             attention_b, attention_gemm_b, attention_reduction_b, attention_size_b = self.flash_attention_kernel_backward(
                 batch_size,
@@ -4298,6 +4359,11 @@ class TimeCalculationLLM(TimeCalculation):
         if self.disable_embedding_unembedding:
             linear_softmax_f = 0.0
             linear_softmax_b = 0.0
+            linear_softmax_mem = {}
+        # Project 2 case study (prefill in chunks with project_param.prefill_logits: last):
+        # only the last pass of a prompt runs the output head.
+        if getattr(self, "prefill_pass_skips_head", False):
+            linear_softmax_f = 0.0
             linear_softmax_mem = {}
         transformer_timings["linear_softmax"] = OperationTiming(
             "linear_softmax",

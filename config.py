@@ -1394,13 +1394,28 @@ class AttentionWindowConfig:
     Every other layer is LOCAL: it attends to at most the last ``window_size``
     tokens. With N = 6 that is layers 5, 11, 17, ... global.
 
-    Nothing prices the window yet: validate_model_config refuses a model that
-    declares one with local layers.
+    Project 2 prices the local layers for inference: decode reads at most
+    ``window_size`` cached tokens, prefill computes only the band of that width,
+    and the KV cache of a local layer holds at most ``window_size`` tokens (see
+    the sliding-window helpers in inference_timing.py).
     """
 
     window_size: int
     local_global_interval: int
     last_layer_global: bool
+
+    def is_global_layer(self, layer_index: int, num_layers: int) -> bool:
+        """The layer rule above for layer ``layer_index`` (0-based)."""
+        interval = int(self.local_global_interval)
+        if interval <= 1:
+            return True
+        if self.last_layer_global and int(layer_index) == int(num_layers) - 1:
+            return True
+        return (int(layer_index) + 1) % interval == 0
+
+    def local_layer_mask(self, num_layers: int) -> List[bool]:
+        """One entry per layer: True where the layer is local (windowed)."""
+        return [not self.is_global_layer(idx, num_layers) for idx in range(int(num_layers))]
 
     @classmethod
     def from_dict(cls, window_dict: Dict[str, object]) -> "AttentionWindowConfig":
@@ -2457,13 +2472,30 @@ def validate_model_config(hw_config: HWConfig, model_config: ModelConfig) -> Non
     if not isinstance(model, LLMConfig):
         raise ValueError("Unsupported model config type for validation")
 
+    # Project 2: local (sliding-window) layers are priced on the inference path only
+    # (decode, prefill and KV-cache memory), for mha/gqa attention on the analytical
+    # backend. Anything else would silently charge a local layer as a global one.
     window = getattr(getattr(model, "attention", None), "window", None)
-    if window is not None and int(window.local_global_interval) != 1:
-        raise ValueError(
-            "model_param.attention.window is declared, but nothing prices it yet: every "
-            "attention op is priced against the full KV context, so a local layer would be "
-            "charged as global. Remove the window block, or add the pricing."
-        )
+    if window is not None and any(window.local_layer_mask(int(model.num_layers))):
+        window_run_type = str(getattr(model, "run_type", "training")).lower()
+        if window_run_type != "inference":
+            raise ValueError(
+                "model_param.attention.window has local layers, which are priced for "
+                "run_type 'inference' only; the training (backward) path would charge "
+                "them as global. Remove the window block for training runs."
+            )
+        window_attention_type = str(getattr(model.attention, "attention_type", "mha")).lower()
+        if window_attention_type == "mla":
+            raise ValueError(
+                "model_param.attention.window is priced for attention_type 'mha' or 'gqa' only; "
+                "the MLA latent-cache path is not windowed."
+            )
+        backend = getattr(hw_config, "execution_backend", None)
+        if str(getattr(backend, "model", "analytical") or "analytical").lower() != "analytical":
+            raise ValueError(
+                "model_param.attention.window has local layers, which only the analytical "
+                "execution backend prices (per-layer times come from helper H4)."
+            )
 
     if model.use_moe and model.top_k > model.num_experts:
         raise ValueError("model_param.moe.top_k cannot exceed model_param.moe.num_experts")

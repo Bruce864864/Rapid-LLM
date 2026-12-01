@@ -521,7 +521,7 @@ def attention_kv_cache_token_bytes(
     )
 
 
-def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_heads, intermediate_size, vocab_size, model_type="gpt"):
+def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_heads, intermediate_size, vocab_size, model_type="gpt", key_len=None):
     """
     Generate GEMM shapes [M, K, N] for a multi-head Transformer decoder block.
 
@@ -532,11 +532,15 @@ def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_hea
         num_heads (int): number of attention heads (H)
         intermediate_size (int): first FFN layer output dimension (typically 4 * D)
         vocab_size (int): vocabulary size (V)
+        key_len (int, optional): Project 2. Keys each query attends to in a local
+            (sliding-window) layer; the attention GEMMs then cover seq_len queries x
+            min(seq_len, key_len) keys. Default: seq_len (a global layer). mha/gqa only.
         
         for a standard multi-head attention, kv_heads = num_heads
 
 
     """
+    attn_key_len = seq_len if key_len is None else min(int(seq_len), int(key_len))
     assert num_heads % kv_heads == 0, "num_heads must be divisible by kv_heads"
     head_dim, q_size, kv_size = attention_dim_sizes(
         d_model,
@@ -603,13 +607,13 @@ def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_hea
             batch_size * kv_heads,
             seq_len * shared_heads,
             head_dim,
-            seq_len,
+            attn_key_len,
         )
 
         gemms["attention_output"] = (
             batch_size * kv_heads,
             seq_len * shared_heads,
-            seq_len,
+            attn_key_len,
             head_dim,
         )
         gemms["output_proj"] = (batch_size, seq_len, q_size, d_model)
@@ -641,7 +645,7 @@ def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_hea
     return gemms
 
 
-def process_gemm_shapes(self, batch_size, seq_len, d_model, num_heads, kv_heads, intermediate_size, vocab_size):
+def process_gemm_shapes(self, batch_size, seq_len, d_model, num_heads, kv_heads, intermediate_size, vocab_size, key_len=None):
     """
     Process GEMM shapes, reshape them into 3d.
 
@@ -652,6 +656,8 @@ def process_gemm_shapes(self, batch_size, seq_len, d_model, num_heads, kv_heads,
         num_heads (int): Number of attention heads.
         intermediate_size (int): First FFN layer output dimension.
         vocab_size (int): Vocabulary size.
+        key_len (int, optional): Project 2, keys per query of a local layer (see
+            multihead_decoder_gemm). Default: seq_len.
     """
     # Generate GEMM shapes in 4D
     gemm_shapes_4d = multihead_decoder_gemm(
@@ -664,6 +670,7 @@ def process_gemm_shapes(self, batch_size, seq_len, d_model, num_heads, kv_heads,
         intermediate_size=intermediate_size,
         vocab_size=vocab_size,
         model_type=self.model_type,
+        key_len=key_len,
     )
 
     processed = OrderedDict()
@@ -890,7 +897,10 @@ def estimate_inference_memory(exp_hw_config, exp_model_config, **kwargs):
     num_SMs = tc.hw_config.tech_config.core.num_bundles
 
     prefill_peak_gb = 0.0
-    if prefill_len > 0:
+    if prefill_len > 0 and tc.prefill_chunk_passes(prefill_len):
+        # Project 2 case study (project_param.prefill_chunk): prefill in several passes.
+        prefill_peak_gb = tc.chunked_prefill(prefill_len, peak_only=True)[2]
+    elif prefill_len > 0:
         transformer_timings, node_breakdown = tc.compute_all_gemm_and_node_times(
             batch_size,
             vocab_size,

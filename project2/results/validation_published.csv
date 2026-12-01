@@ -1,0 +1,35 @@
+check,quantity,unit,model,reference,error_pct,note,source
+handout,"KV cache per request at 128K, dense",GiB,17.0,17.0,0.0,,"preliminary course handout, 'What does SWA save?'"
+handout,"Batch that fits in 65 GiB of KV at 128K, dense",sequences,3,3,0.0,,"preliminary course handout, 'What does SWA save?'"
+handout,"KV cache per request at 128K, sliding window 5:1, w = 1024",GiB,2.61328125,2.61,0.12571839080460248,,"preliminary course handout, 'What does SWA save?'"
+handout,"Batch that fits in 65 GiB of KV at 128K, sliding window 5:1, w = 1024",sequences,24,24,0.0,,"preliminary course handout, 'What does SWA save?'"
+gemma3_report,"KV cache at 32K, Gemma 3 4B, every layer full length",GB,4.563402752,4.7,-2.9063244255319183,report Table 3: 12.7 - 8.0 GB,https://arxiv.org/html/2503.19786
+gemma3_report,"KV cache / weights at 32K, Gemma 3 4B, every layer full length",%,58.80224279107875,58.75,0.08892389970850566,"ours: weights 7.76 GB (text backbone, bf16); report: 4.7 / 8.0",https://arxiv.org/html/2503.19786
+gemma3_report,"KV cache at 32K, Gemma 3 4B, sliding window 5:1, w = 1024",GB,0.792723456,,,what Table 3 would show if it counted the window; it reports 4.7 GB,https://arxiv.org/html/2503.19786
+gemma3_report,"KV cache at 32K, Gemma 3 12B, every layer full length",GB,12.884901888000002,14.9,-13.524148402684554,report Table 3; it does not say what else its +KV column holds,https://arxiv.org/html/2503.19786
+gemma3_report,"KV cache at 32K, Gemma 3 27B, every layer full length",GB,16.642998272,18.7,-11.00000924064171,report Table 3; it does not say what else its +KV column holds,https://arxiv.org/html/2503.19786
+gemma3_report,"KV cache of 1 global in 4 layers, w = 1024, over global only at 32K (26 layers)",ratio,0.2548076923076923,0.25,1.9230769230769162,"report Fig. 5 text: less than 15% against 60%, so the reference is an upper bound",https://arxiv.org/html/2503.19786
+mistral_7b,"Rolling buffer cache at 32K tokens, W = 4096: cache reduction",x,8.0,8.0,0.0,"every layer local, as in Mistral 7B",https://arxiv.org/abs/2310.06825
+mistral_7b,"Attention speedup of the window at 16K tokens, W = 4096, 25% utilization",x,2.231692002893762,2.0,11.584600144688096,attention kernel only; the paper compares with a vanilla attention baseline,https://arxiv.org/abs/2310.06825
+mistral_7b,"Attention speedup of the window at 16K tokens, W = 4096, fitted utilization",x,1.5384923025761934,2.0,-23.07538487119033,attention kernel only; the paper compares with a vanilla attention baseline,https://arxiv.org/abs/2310.06825
+flashmask,"Attention kernel, 8K tokens, causal, 25% utilization",ms,114.54588038794589,39.01,193.63209532926402,RAPID-LLM as shipped,https://arxiv.org/html/2410.01359
+flashmask,"Attention kernel, 8K tokens, causal, fitted utilization",ms,38.77572946853657,39.01,-0.6005396858842096,not used in the fit,https://arxiv.org/html/2410.01359
+flashmask,"Attention kernel, 8K tokens, sliding window (w = 512), 25% utilization",ms,17.089968646417113,8.83,93.54437878162075,RAPID-LLM as shipped,https://arxiv.org/html/2410.01359
+flashmask,"Attention kernel, 8K tokens, sliding window (w = 512), fitted utilization",ms,8.397472328727565,8.83,-4.898388123130638,not used in the fit,https://arxiv.org/html/2410.01359
+flashmask,"Sliding window / causal kernel time, 8K tokens, tile count only",ratio,0.1491975843088946,0.22635221738015895,-34.08609553918485,window not stated in the paper; inferred as N / 16,https://arxiv.org/html/2410.01359
+flashmask,"Attention kernel, 32K tokens, causal, 25% utilization",ms,452.8335197890491,153.25,195.48679920981996,RAPID-LLM as shipped,https://arxiv.org/html/2410.01359
+flashmask,"Attention kernel, 32K tokens, causal, fitted utilization",ms,153.25000000000003,153.25,1.854597678982317e-14,fitted on this point,https://arxiv.org/html/2410.01359
+flashmask,"Attention kernel, 32K tokens, sliding window (w = 2048), 25% utilization",ms,58.05448748014445,28.5,103.69995607068229,RAPID-LLM as shipped,https://arxiv.org/html/2410.01359
+flashmask,"Attention kernel, 32K tokens, sliding window (w = 2048), fitted utilization",ms,28.500000000000007,28.5,2.49313240617579e-14,fitted on this point,https://arxiv.org/html/2410.01359
+flashmask,"Sliding window / causal kernel time, 32K tokens, tile count only",ratio,0.12820271676705589,0.1859706362153344,-31.06292510683749,window not stated in the paper; inferred as N / 16,https://arxiv.org/html/2410.01359
+flashmask,"Attention kernel, 128K tokens, causal, 25% utilization",ms,1805.984077393462,631.12,186.15541852475948,RAPID-LLM as shipped,https://arxiv.org/html/2410.01359
+flashmask,"Attention kernel, 128K tokens, causal, fitted utilization",ms,611.1470821258538,631.12,-3.1646783296593703,not used in the fit,https://arxiv.org/html/2410.01359
+flashmask,"Attention kernel, 128K tokens, sliding window (w = 8192), 25% utilization",ms,221.91256281505383,105.78,109.78688108815828,RAPID-LLM as shipped,https://arxiv.org/html/2410.01359
+flashmask,"Attention kernel, 128K tokens, sliding window (w = 8192), fitted utilization",ms,108.91011068508978,105.78,2.9590760872469044,not used in the fit,https://arxiv.org/html/2410.01359
+flashmask,"Sliding window / causal kernel time, 128K tokens, tile count only",ratio,0.12287625654780715,0.16760679427050323,-26.68778310412928,window not stated in the paper; inferred as N / 16,https://arxiv.org/html/2410.01359
+moa_vicuna,"Vicuna-7B dense decode throughput, 4K context, batch 30",tokens/s,609.6632306998988,628.8,-3.04337934161914,vLLM on an A100 80 GB,https://arxiv.org/html/2406.14909
+moa_vicuna,"Vicuna-7B dense decode throughput, 8K context, batch 15",tokens/s,329.7037464712148,323.0,2.0754633037816714,vLLM on an A100 80 GB,https://arxiv.org/html/2406.14909
+moa_vicuna,"Vicuna-7B dense decode throughput, 16K context, batch 8",tokens/s,174.0851609454181,145.5,19.64615872537326,vLLM on an A100 80 GB,https://arxiv.org/html/2406.14909
+msa_paper,MSA decode attention speedup at 1M tokens,x,8.252986788963922,7.6,8.591931433735816,"attention only, 1M tokens, block 128, top-k 16; the paper measured on H800 GPUs",https://arxiv.org/html/2606.13392v1
+msa_paper,MSA prefill attention speedup at 1M tokens (paper: measured time),x,27.957121885820992,14.2,96.88114004099292,"attention only, 1M tokens, block 128, top-k 16; the paper measured on H800 GPUs",https://arxiv.org/html/2606.13392v1
+msa_paper,MSA prefill attention speedup at 1M tokens (paper: FLOPs reduction),x,27.957121885820992,28.4,-1.559429979503543,"attention only, 1M tokens, block 128, top-k 16; the paper measured on H800 GPUs",https://arxiv.org/html/2606.13392v1

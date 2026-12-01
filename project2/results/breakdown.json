@@ -1,0 +1,41 @@
+{
+  "batch": 16,
+  "prompt": 8192,
+  "window_size": 1024,
+  "layers": 34,
+  "local_layers": 29,
+  "decode_step": {
+    "dense": {
+      "attention": 0.010085815595057121,
+      "other_layer_work": 0.007372012630601714,
+      "head": 0.0006907468147062702,
+      "total": 0.018148575040365114
+    },
+    "swa": {
+      "attention": 0.003571662863637073,
+      "other_layer_work": 0.007372012630601714,
+      "head": 0.0006907468147062702,
+      "total": 0.011634422308945062
+    },
+    "attention_per_global_layer": 0.0002966416351487389,
+    "attention_per_local_layer": 7.201567889287512e-05,
+    "other_per_layer": 0.0002168239009000504
+  },
+  "prefill": {
+    "dense": {
+      "attention": 1.946330281983156,
+      "other_layer_work": 3.119022609691084,
+      "head": 0.7407893842106849,
+      "total": 5.806142275884923
+    },
+    "swa": {
+      "attention": 0.717745061074304,
+      "other_layer_work": 3.119022609691084,
+      "head": 0.7407893842106849,
+      "total": 4.5775570549760705
+    },
+    "attention_per_global_layer": 0.05724500829362224,
+    "attention_per_local_layer": 0.014880000676075615,
+    "other_per_layer": 0.09173595910856129
+  }
+}

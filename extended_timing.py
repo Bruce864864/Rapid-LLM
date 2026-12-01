@@ -33,6 +33,7 @@ Semantics:
 
 from __future__ import annotations
 
+import functools
 import math
 import warnings
 from dataclasses import dataclass
@@ -310,10 +311,16 @@ def create(hw_config: Any) -> ExtendedRooflineGemmBackend:
     return ExtendedRooflineGemmBackend(hw_config)
 
 
+@functools.lru_cache(maxsize=4096)
 def _select_gemm_kernel(
     problem: GemmProblemSpec, gpu: GpuSpec
 ) -> GemmCandidateEvaluation:
-    """Rank the catalog cheaply, price the shortlist, pick the best kernel."""
+    """Rank the catalog cheaply, price the shortlist, pick the best kernel.
+
+    Memoised (Project 2): it is a pure function of two frozen dataclasses, and a
+    sliding-window model prices the local-layer prefill block right after the global
+    one with the same non-attention GEMMs. The cache changes no number.
+    """
     ranked = sorted(
         _GEMM_KERNEL_CATALOG,
         key=lambda kernel: _cheap_kernel_score(kernel, problem, gpu),

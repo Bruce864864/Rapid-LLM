@@ -1,0 +1,8 @@
+# Project 2: the result and measurement files are written with the line endings of the platform
+# they were produced on. Keep them LF in the repository, so that a rerun on another platform
+# does not show every file as changed.
+project2/results/*.csv text
+project2/results/*.json text
+project2/results/*.md text
+project2/measurements/*.csv text
+project2/measurements/*.json text

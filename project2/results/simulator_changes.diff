@@ -1,0 +1,1050 @@
+diff --git a/base_timing.py b/base_timing.py
+index 1e2fd7d406a22d8de504c3e42cc796a2552fc345..eebc319b1879cb24dc20f89b1b3e7d0d07c17da9 100644
+--- a/base_timing.py
++++ b/base_timing.py
+@@ -632,7 +632,8 @@ class TimeCalculation:
+         return max_time
+     
+     def get_gemm_time(self, dim1, dim2, dim3, name="", 
+-                    flashattn_enable=False, disable_overhead=False, read_bytes_l2=0, write_bytes_l2=0, original=False):
++                    flashattn_enable=False, disable_overhead=False, read_bytes_l2=0, write_bytes_l2=0, original=False,
++                    flash_util=None):
+         # Streaming best selection to avoid building large dicts
+         best_time = float("inf")
+         best_choice = None  # type: Optional[tuple]
+@@ -670,6 +671,8 @@ class TimeCalculation:
+ 
+             if flashattn_enable:
+                 sm_util = 0.25 # assume 25% SM utilization for FlashAttention (Dao, 2023)
++                if flash_util is not None:  # Project 2 case study: a measured utilization instead
++                    sm_util = float(flash_util)
+             else:
+                 sm_util = 1
+                 gemm_waves = self.mem_layer[1].calc_waves_per_sm(dim1, dim2, dim3, gemm.l2_M, gemm.l2_K, gemm.l2_N)
+diff --git a/config.py b/config.py
+index 7a26a4ff653def63e7bf0bee0875cc874ba42a72..ea23a8f4e8617a3adc1848513807dbd57bda33f8 100644
+--- a/config.py
++++ b/config.py
+@@ -1394,14 +1394,29 @@ class AttentionWindowConfig:
+     Every other layer is LOCAL: it attends to at most the last ``window_size``
+     tokens. With N = 6 that is layers 5, 11, 17, ... global.
+ 
+-    Nothing prices the window yet: validate_model_config refuses a model that
+-    declares one with local layers.
++    Project 2 prices the local layers for inference: decode reads at most
++    ``window_size`` cached tokens, prefill computes only the band of that width,
++    and the KV cache of a local layer holds at most ``window_size`` tokens (see
++    the sliding-window helpers in inference_timing.py).
+     """
+ 
+     window_size: int
+     local_global_interval: int
+     last_layer_global: bool
+ 
++    def is_global_layer(self, layer_index: int, num_layers: int) -> bool:
++        """The layer rule above for layer ``layer_index`` (0-based)."""
++        interval = int(self.local_global_interval)
++        if interval <= 1:
++            return True
++        if self.last_layer_global and int(layer_index) == int(num_layers) - 1:
++            return True
++        return (int(layer_index) + 1) % interval == 0
++
++    def local_layer_mask(self, num_layers: int) -> List[bool]:
++        """One entry per layer: True where the layer is local (windowed)."""
++        return [not self.is_global_layer(idx, num_layers) for idx in range(int(num_layers))]
++
+     @classmethod
+     def from_dict(cls, window_dict: Dict[str, object]) -> "AttentionWindowConfig":
+         window_dict = _require_mapping("model_param.attention.window", window_dict)
+@@ -2457,13 +2472,30 @@ def validate_model_config(hw_config: HWConfig, model_config: ModelConfig) -> Non
+     if not isinstance(model, LLMConfig):
+         raise ValueError("Unsupported model config type for validation")
+ 
++    # Project 2: local (sliding-window) layers are priced on the inference path only
++    # (decode, prefill and KV-cache memory), for mha/gqa attention on the analytical
++    # backend. Anything else would silently charge a local layer as a global one.
+     window = getattr(getattr(model, "attention", None), "window", None)
+-    if window is not None and int(window.local_global_interval) != 1:
+-        raise ValueError(
+-            "model_param.attention.window is declared, but nothing prices it yet: every "
+-            "attention op is priced against the full KV context, so a local layer would be "
+-            "charged as global. Remove the window block, or add the pricing."
+-        )
++    if window is not None and any(window.local_layer_mask(int(model.num_layers))):
++        window_run_type = str(getattr(model, "run_type", "training")).lower()
++        if window_run_type != "inference":
++            raise ValueError(
++                "model_param.attention.window has local layers, which are priced for "
++                "run_type 'inference' only; the training (backward) path would charge "
++                "them as global. Remove the window block for training runs."
++            )
++        window_attention_type = str(getattr(model.attention, "attention_type", "mha")).lower()
++        if window_attention_type == "mla":
++            raise ValueError(
++                "model_param.attention.window is priced for attention_type 'mha' or 'gqa' only; "
++                "the MLA latent-cache path is not windowed."
++            )
++        backend = getattr(hw_config, "execution_backend", None)
++        if str(getattr(backend, "model", "analytical") or "analytical").lower() != "analytical":
++            raise ValueError(
++                "model_param.attention.window has local layers, which only the analytical "
++                "execution backend prices (per-layer times come from helper H4)."
++            )
+ 
+     if model.use_moe and model.top_k > model.num_experts:
+         raise ValueError("model_param.moe.top_k cannot exceed model_param.moe.num_experts")
+diff --git a/extended_timing.py b/extended_timing.py
+index ef6e244a170986fcd4e1e2fae78fa71ee3d19686..34e18c0233920fdd54491d67129e0cd83144c5bd 100644
+--- a/extended_timing.py
++++ b/extended_timing.py
+@@ -33,6 +33,7 @@ Semantics:
+ 
+ from __future__ import annotations
+ 
++import functools
+ import math
+ import warnings
+ from dataclasses import dataclass
+@@ -310,10 +311,16 @@ def create(hw_config: Any) -> ExtendedRooflineGemmBackend:
+     return ExtendedRooflineGemmBackend(hw_config)
+ 
+ 
++@functools.lru_cache(maxsize=4096)
+ def _select_gemm_kernel(
+     problem: GemmProblemSpec, gpu: GpuSpec
+ ) -> GemmCandidateEvaluation:
+-    """Rank the catalog cheaply, price the shortlist, pick the best kernel."""
++    """Rank the catalog cheaply, price the shortlist, pick the best kernel.
++
++    Memoised (Project 2): it is a pure function of two frozen dataclasses, and a
++    sliding-window model prices the local-layer prefill block right after the global
++    one with the same non-attention GEMMs. The cache changes no number.
++    """
+     ranked = sorted(
+         _GEMM_KERNEL_CATALOG,
+         key=lambda kernel: _cheap_kernel_score(kernel, problem, gpu),
+diff --git a/inference_timing.py b/inference_timing.py
+index b1a502dd49fb13c7b1c3db66234de899b3551ed7..f658d05989c7886fa23d181d57761d8bcd7305e8 100644
+--- a/inference_timing.py
++++ b/inference_timing.py
+@@ -15,6 +15,7 @@
+ 
+ """LLM inference prefill time-calculation entry points."""
+ 
++import copy
+ import math
+ import os
+ from types import SimpleNamespace
+@@ -56,6 +57,358 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+         super().__init__(hw_config, model_config, mode, output_dir)
+         self._raw_model_config = model_config
+ 
++    # ------------------------------------------------------------------
++    # Project 2: sliding-window attention.
++    #
++    # model_param.attention.window makes some layers LOCAL: they attend to the last
++    # window_size tokens only (the query itself included); the other layers stay GLOBAL.
++    #   decode  - a local layer reads min(context, w) cached tokens  (_window_decode_blocks)
++    #   prefill - a local layer computes only the band of width w    (_window_prefill_blocks)
++    #   memory  - a local layer keeps min(context, w) tokens of K/V  (kv_cache_tokens_by_layer)
++    # Timing goes through helper H4 (one block template per layer kind) and memory
++    # through helper H3. With no window, with every layer global, or while the window
++    # still covers the whole context, nothing below is used and every number is the
++    # dense one.
++    #
++    # Stretch case study, off unless the model YAML has project_param.msa: MiniMax Sparse
++    # Attention (_msa_config). An MSA layer reads only its top-k blocks but keeps the
++    # whole K/V, so it cuts reads, not memory, and pays for an index that picks the blocks.
++    #
++    # Case study, off unless the model YAML has project_param.prefill_chunk: prefill in
++    # chunks (prefill_chunk_passes), the engine-side companion of the rolling KV buffer.
++    # ------------------------------------------------------------------
++    def _attention_window(self):
++        """model_param.attention.window if the model has local layers, else None."""
++        model_cfg = getattr(self._raw_model_config, "model_config", None)
++        window = getattr(getattr(model_cfg, "attention", None), "window", None)
++        if window is None or not any(window.local_layer_mask(self.num_layers)):
++            return None
++        return window
++
++    def local_layer_mask(self) -> List[bool]:
++        """One entry per layer: True where the layer is local (windowed)."""
++        window = self._attention_window()
++        if window is None:
++            return [False] * int(self.num_layers)
++        return window.local_layer_mask(self.num_layers)
++
++    def _msa_config(self) -> Optional[Dict[str, object]]:
++        """project_param.msa (helper H1): MiniMax Sparse Attention, arXiv 2606.13392.
++
++            project_param:
++              msa:
++                block_size: 128   # tokens per block
++                top_k: 16         # blocks a query attends to (its own block is one of them)
++                index_dim: 128    # width of the index key every token keeps for block scoring
++                layers: global    # global: layers that are not local use MSA; all: every layer
++
++        An MSA layer attends to block_size x top_k tokens (its budget) chosen by scoring
++        one shared index key per token. Returns None when the block is absent.
++        """
++        raw = (self.project_param or {}).get("msa")
++        if not raw:
++            return None
++        if not isinstance(raw, dict):
++            raise ValueError("project_param.msa must be a mapping")
++        unknown = sorted(set(raw) - {"block_size", "top_k", "index_dim", "layers"})
++        if unknown:
++            raise ValueError(f"project_param.msa does not support the keys: {', '.join(unknown)}")
++        config = {key: int(raw.get(key, default)) for key, default in
++                  (("block_size", 128), ("top_k", 16), ("index_dim", 128))}
++        if min(config.values()) < 1:
++            raise ValueError("project_param.msa: block_size, top_k and index_dim must be positive")
++        config["layers"] = str(raw.get("layers", "global")).strip().lower()
++        if config["layers"] not in {"global", "all"}:
++            raise ValueError("project_param.msa.layers must be 'global' or 'all'")
++        if str(getattr(self, "attention_type", "mha")).lower() == "mla":
++            raise NotImplementedError("project_param.msa is priced for mha/gqa attention only")
++        config["budget"] = config["block_size"] * config["top_k"]
++        return config
++
++    def layer_attention_kinds(self) -> List[str]:
++        """Attention of every layer: "global", "local" (sliding window) or "msa"."""
++        kinds = ["local" if is_local else "global" for is_local in self.local_layer_mask()]
++        msa = self._msa_config()
++        if msa is not None:
++            if msa["layers"] == "all":
++                kinds = ["msa"] * len(kinds)
++            else:
++                kinds = ["msa" if kind == "global" else kind for kind in kinds]
++        return kinds
++
++    def _attention_reach(self, kind: str) -> Optional[int]:
++        """Keys a query of this kind of layer attends to at most (None: the whole context)."""
++        if kind == "local":
++            return int(self._attention_window().window_size)
++        if kind == "msa":
++            return int(self._msa_config()["budget"])
++        return None
++
++    def kv_cache_tokens_by_layer(self, context_tokens: int) -> List[int]:
++        """Tokens of K/V each layer keeps at this context. A local layer keeps the last
++        window_size tokens; a global or MSA layer keeps the whole context."""
++        context_tokens = int(context_tokens)
++        return [
++            min(context_tokens, self._attention_reach("local")) if kind == "local" else context_tokens
++            for kind in self.layer_attention_kinds()
++        ]
++
++    def kv_read_tokens_by_layer(self, context_tokens: int) -> List[int]:
++        """Tokens of K/V each layer reads in one decode step at this context."""
++        context_tokens = int(context_tokens)
++        return [
++            context_tokens if kind == "global" else min(context_tokens, self._attention_reach(kind))
++            for kind in self.layer_attention_kinds()
++        ]
++
++    def kv_index_bytes_by_layer(self, context_tokens: int, batch_size: int) -> List[float]:
++        """Bytes of MSA index keys each layer keeps (and scans in a decode step): one key of
++        index_dim values per token, in the KV-cache precision. Zero for other layers."""
++        msa = self._msa_config()
++        per_layer = 0.0
++        if msa is not None:
++            per_layer = float(batch_size) * int(context_tokens) * msa["index_dim"] * float(self.precision.kv_cache)
++        return [per_layer if kind == "msa" else 0.0 for kind in self.layer_attention_kinds()]
++
++    def prefill_attention_key_len(self, seq_len: int) -> Optional[int]:
++        """Keys per query of the widest attention any layer runs in prefill.
++
++        None means the full prompt (some layer is global). Only a model with no global
++        layer never builds a seq_len x seq_len attention.
++        """
++        kinds = set(self.layer_attention_kinds())
++        if "global" in kinds:
++            return None
++        widest = max(self._attention_reach(kind) for kind in kinds)
++        return None if widest >= int(seq_len) else widest
++
++    def prefill_logits_last_only(self) -> bool:
++        """Case-study switch project_param.prefill_logits (helper H1).
++
++        "all" (default) is RAPID-LLM's own prefill: the output head runs on every
++        prompt token. "last" runs it on the last prompt token of each sequence only,
++        which is all a serving engine needs to start decoding. It changes the prefill
++        output-head time and the size of the logits buffer, nothing else.
++        """
++        value = str((self.project_param or {}).get("prefill_logits", "all")).strip().lower()
++        if value not in {"all", "last"}:
++            raise ValueError(f"project_param.prefill_logits must be 'all' or 'last' (got {value!r})")
++        return value == "last"
++
++    # The calculator of one pass of a chunked prefill carries these two values (set by
++    # _prefill_pass_calculator). On every other calculator they keep these defaults.
++    prefill_offset = 0  # prompt tokens already in the KV cache when the pass starts
++    prefill_pass_skips_head = False  # True on a pass that runs no output head
++
++    def prefill_chunk_passes(self, prefill_len: int) -> List[Tuple[int, int]]:
++        """Case-study switch project_param.prefill_chunk (helper H1): prefill in chunks.
++
++            project_param:
++              prefill_chunk: 1024   # prompt tokens per prefill pass
++
++        A serving engine need not push a whole prompt through the model at once. It can
++        run it in passes of prefill_chunk tokens (Mistral 7B, "Pre-fill and chunking";
++        vLLM and llama.cpp do it too): each pass attends to the KV cache of the earlier
++        passes and to itself, so only one chunk of activations is alive at a time.
++        Returns (tokens already cached, tokens in the pass) for every pass, or [] when
++        prefill is a single pass: the key is absent (the default) or one chunk covers
++        the prompt.
++        """
++        chunk = (self.project_param or {}).get("prefill_chunk")
++        if chunk is None:
++            return []
++        if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk < 1:
++            raise ValueError(f"project_param.prefill_chunk must be a positive integer (got {chunk!r})")
++        prefill_len = int(prefill_len)
++        if chunk >= prefill_len:
++            return []
++        if not self.flash_attention or str(getattr(self, "attention_type", "mha")).lower() == "mla":
++            raise NotImplementedError("project_param.prefill_chunk is priced for FlashAttention with mha/gqa attention")
++        if self._msa_config() is not None:
++            raise NotImplementedError("project_param.prefill_chunk and project_param.msa are not priced together")
++        if max(1, int(self.cp)) > 1:
++            raise NotImplementedError("project_param.prefill_chunk is priced without context parallelism (cp = 1)")
++        return [(start, min(chunk, prefill_len - start)) for start in range(0, prefill_len, chunk)]
++
++    def _prefill_pass_calculator(self, offset: int, tokens: int, *, last: bool) -> "TimeCalculationLLMInference":
++        """The calculator of one pass of a chunked prefill: `tokens` prompt tokens that
++        follow `offset` tokens already in the KV cache.
++
++        It is this model with a prompt of `tokens` and no decode, so the pass goes through
++        RAPID-LLM's own prefill. The offset changes two things there: the attention of the
++        pass also covers the cached tokens (a global layer all of them, a local layer the
++        last w), and the KV cache holds them while the pass runs.
++        """
++        config = copy.deepcopy(self._raw_model_config)
++        config.model_config.seq_len = int(tokens)
++        config.model_config.decode_len = 0
++        config.project_param = {
++            key: value for key, value in (config.project_param or {}).items() if key != "prefill_chunk"
++        }
++        calculator = type(self)(self.hw_config, config, self.mode, output_dir=self.output_dir)
++        calculator.prefill_offset = int(offset)
++        calculator.prefill_pass_skips_head = self.prefill_logits_last_only() and not last
++        return calculator
++
++    def chunked_prefill(self, prefill_len: int, *, peak_only: bool = False) -> Tuple[float, float, float]:
++        """Prefill in the passes of prefill_chunk_passes: (seconds, energy, peak memory in GiB).
++
++        Time and energy add up over the passes; the peak is the largest pass peak. A pass
++        holds the weights, the KV cache up to its last token and the activations of its
++        own tokens, so among passes of equal length the last one peaks highest. peak_only
++        prices just that pass and the final (possibly shorter) one, and returns no time.
++        """
++        passes = self.prefill_chunk_passes(prefill_len)
++        final = len(passes) - 1
++        wanted = list(range(len(passes)))
++        if peak_only:
++            last_full = max(index for index, (_, tokens) in enumerate(passes) if tokens == passes[0][1])
++            wanted = sorted({last_full, final})
++        total_time, total_energy, peak_gb = 0.0, 0.0, 0.0
++        for index in wanted:
++            offset, tokens = passes[index]
++            calculator = self._prefill_pass_calculator(offset, tokens, last=index == final)
++            seconds, energy = calculator.calc_time()
++            total_time += seconds
++            total_energy += energy
++            peak_gb = max(peak_gb, calculator.memory_prefill_peak_gb)
++        if peak_only:
++            return 0.0, 0.0, peak_gb
++        return total_time, total_energy, peak_gb
++
++    def _window_layer_block_kinds(self, context_tokens: Optional[int] = None) -> Tuple[str, ...]:
++        """Helper H4 kind of every layer.
++
++        Global layers use the two built-in templates ("dense", "moe"). A local layer is
++        "local" (dense feed-forward) or "local_moe" (MoE feed-forward), an MSA layer "msa"
++        or "msa_moe". With context_tokens given, a local layer whose window covers that
++        context is named like a global one, because it costs the same.
++        """
++        moe_mask = list(getattr(self, "moe_layer_mask", []) or [])
++        kinds = []
++        for idx, attention in enumerate(self.layer_attention_kinds()):
++            is_moe = bool(self.use_moe and idx < len(moe_mask) and moe_mask[idx])
++            covered = context_tokens is not None and attention == "local"
++            if covered and self._attention_reach("local") >= int(context_tokens):
++                attention = "global"
++            if attention == "global":
++                kinds.append("moe" if is_moe else "dense")
++            else:
++                kinds.append(f"{attention}_moe" if is_moe else attention)
++        return tuple(kinds)
++
++    def _msa_decode_index_time(self, msa: Dict[str, object], batch_size: int, context_tokens: int) -> float:
++        """Index cost of one MSA layer in one decode step: the index query of every KV group
++        scores the index keys of the whole context (a scan of context x index_dim values)."""
++        index_gemm = (int(batch_size), int(self.kv_heads), int(msa["index_dim"]), int(context_tokens))
++        index_time, reduction, _size, _flops, _mem = self.parallelism_gemm_forward(
++            index_gemm, "decode_msa_index_f", gemm_type=GemmType.ATTENTION_SCORE, decode=True
++        )
++        return index_time + reduction
++
++    def _msa_prefill_index_time(self, msa: Dict[str, object], batch_size: int, seq_len: int) -> float:
++        """Index cost of one MSA layer in prefill: every KV group scores the index keys over
++        the causal triangle (tile by tile, like the attention scores), then one pass over
++        the (query, block) scores picks the top-k blocks."""
++        tile = int(self.attention_tile_size or 128)
++        rows = math.ceil(int(seq_len) / tile)
++        tiles = rows * (rows + 1) // 2
++        per_tile = self.get_gemm_time(
++            tile, int(msa["index_dim"]), tile, "msa_index_score_f",
++            read_bytes_l2=tile * int(msa["index_dim"]) * self.precision.activations,
++            flashattn_enable=True, flash_util=self._flash_utilization(banded=False),
++        )[0]
++        groups = batch_size * self.kv_heads / max(1, self.tp)
++        score_time = per_tile * tiles * groups + self.O
++        blocks = math.ceil(int(seq_len) / int(msa["block_size"]))
++        score_values = int(seq_len) * blocks / 2.0 * groups  # causal half of (query, block) pairs
++        topk_time = self.roofline(0, int(8 * score_values), "msa_topk", mem_level=self.num_levels - 1) + self.O
++        return score_time + topk_time
++
++    def _window_decode_blocks(self, *, batch_size: int, total_seq_len: int, query_tokens: int = 1):
++        """Helper H4 inputs for one decode step at a context of total_seq_len tokens.
++
++        A local layer is the usual decode block priced at a context of
++        min(total_seq_len, w): its attention reads only the last w cached tokens. All
++        other operations of the block see one new token and do not change. An MSA layer
++        is the block at min(total_seq_len, budget) plus its index scan.
++        Returns (block_timings_by_kind, layer_block_kinds), or (None, ()) when every
++        layer costs what a global layer costs at this context.
++        """
++        layer_block_kinds = self._window_layer_block_kinds(total_seq_len)
++        special = sorted(set(layer_block_kinds) - {"dense", "moe"})
++        if not special:
++            return None, ()
++        msa = self._msa_config()
++        block_timings_by_kind = {}
++        for kind in special:
++            attention = kind.split("_")[0]
++            timings, breakdown = self._build_decode_transformer_results(
++                batch_size=batch_size,
++                total_seq_len=min(int(total_seq_len), self._attention_reach(attention)),
++                use_moe_layer=kind.endswith("_moe"),
++                gemm_shapes=None,
++                query_tokens=query_tokens,
++            )
++            if attention == "msa":
++                breakdown = dict(breakdown)
++                breakdown["transformer_time_f"] += self._msa_decode_index_time(msa, batch_size, total_seq_len)
++            block_timings_by_kind[kind] = (timings, breakdown)
++        return block_timings_by_kind, layer_block_kinds
++
++    def _window_prefill_blocks(
++        self,
++        *,
++        batch_size: int,
++        vocab_size: int,
++        hidden_dim: int,
++        prefill_len: int,
++        num_heads: int,
++        kv_heads: int,
++        intermediate_size: int,
++        num_SMs: int,
++    ):
++        """Helper H4 inputs for prefill.
++
++        A local layer is the usual prefill block with attention restricted to the band
++        of width w (flash_attention_kernel_forward counts only the band's tiles; without
++        FlashAttention the attention GEMMs cover prefill_len queries x w keys). An MSA
++        layer is priced as a band as wide as its budget, plus its index scoring.
++        Returns (block_timings_by_kind, layer_block_kinds), or (None, ()) when every
++        layer costs what a global layer costs for this prompt.
++        """
++        # prefill_offset is 0 except on one pass of a chunked prefill (case study), whose
++        # queries start after that many cached tokens.
++        context = int(prefill_len) + int(self.prefill_offset)
++        layer_block_kinds = self._window_layer_block_kinds(context)
++        special = sorted(set(layer_block_kinds) - {"dense", "moe"})
++        if not special:
++            return None, ()
++        msa = self._msa_config()
++        block_timings_by_kind = {}
++        for kind in special:
++            attention = kind.split("_")[0]
++            use_moe_layer = kind.endswith("_moe")
++            reach = self._attention_reach(attention)
++            timings, breakdown = self.compute_all_gemm_and_node_times(
++                batch_size,
++                vocab_size,
++                hidden_dim,
++                prefill_len,
++                num_heads,
++                kv_heads,
++                self.moe_intermediate_size if use_moe_layer else intermediate_size,
++                num_SMs,
++                use_moe_override=use_moe_layer,
++                attention_window=reach if reach < context else None,
++                attention_offset=self.prefill_offset,
++            )
++            if attention == "msa":
++                breakdown = dict(breakdown)
++                breakdown["transformer_time_f"] += self._msa_prefill_index_time(msa, batch_size, prefill_len)
++            block_timings_by_kind[kind] = (timings, breakdown)
++        return block_timings_by_kind, layer_block_kinds
++
+     def _build_decode_transformer_results(
+         self,
+         *,
+@@ -654,6 +1007,13 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+                     sort_keys=True,
+                 )
+ 
++        # Project 2 (helper H4): local layers read at most window_size cached tokens.
++        block_timings_by_kind, layer_block_kinds = self._window_decode_blocks(
++            batch_size=batch_size,
++            total_seq_len=total_seq_len,
++            query_tokens=query_tokens,
++        )
++
+         return self._prepare_execution_graphs(
+             node_breakdown=node_breakdown,
+             transformer_timings=transformer_timings,
+@@ -667,8 +1027,8 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+             include_pipeline_backward=False,
+             include_transformer_backward=False,
+             gemm_shapes=decode_gemm_shapes_moe if self.use_moe else decode_gemm_shapes_dense,
+-            block_timings_by_kind=None,  # helper H4: extra layer kinds (Project 2)
+-            layer_block_kinds=(),
++            block_timings_by_kind=block_timings_by_kind,
++            layer_block_kinds=layer_block_kinds,
+         ), energy
+     
+     def calc_energy(self, transformer_timings: Dict[str, OperationTiming], cross_layer_comm) -> float:
+@@ -755,6 +1115,15 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+             self.transformer_backward_root_moe = None
+             self.transformer_analytical_time_forward = None
+             self.transformer_analytical_time_backward = None
++        elif self.prefill_chunk_passes(prefill_len):
++            # Project 2 case study (project_param.prefill_chunk): prefill in several passes,
++            # each priced by its own calculator, so no prefill graph is kept on this one.
++            total_time, total_energy, prefill_peak_gb = self.chunked_prefill(prefill_len)
++            for name in ("pipeline_graph", "pipeline_root", "pipeline_interconnect", "transformer_graph",
++                         "transformer_forward_root", "transformer_backward_root", "transformer_graph_moe",
++                         "transformer_forward_root_moe", "transformer_backward_root_moe",
++                         "transformer_analytical_time_forward", "transformer_analytical_time_backward"):
++                setattr(self, name, None)
+         else:
+             num_SMs = self.hw_config.tech_config.core.num_bundles
+             transformer_timings, node_breakdown = self.compute_all_gemm_and_node_times(
+@@ -767,6 +1136,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+                 intermediate_size,
+                 num_SMs,
+                 use_moe_override=False,
++                attention_offset=self.prefill_offset,  # 0 unless this is one pass of a chunked prefill
+             )
+             moe_transformer_timings = None
+             moe_node_breakdown = None
+@@ -781,6 +1151,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+                     self.moe_intermediate_size,
+                     num_SMs,
+                     use_moe_override=True,
++                    attention_offset=self.prefill_offset,
+                 )
+ 
+             output_act_bytes = batch_size * prefill_len * hidden_dim * self.precision_bytes
+@@ -804,6 +1175,18 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+             if getattr(self, "disable_kv_cache", False):
+                 token_bytes = 0.0
+ 
++            # Project 2 (helper H4): local layers compute only the band of width w.
++            block_timings_by_kind, layer_block_kinds = self._window_prefill_blocks(
++                batch_size=batch_size,
++                vocab_size=vocab_size,
++                hidden_dim=hidden_dim,
++                prefill_len=prefill_len,
++                num_heads=num_heads,
++                kv_heads=kv_heads,
++                intermediate_size=intermediate_size,
++                num_SMs=num_SMs,
++            )
++
+             (
+                 pipeline_graph,
+                 pipeline_root,
+@@ -828,8 +1211,8 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+                 vocab_size=vocab_size,
+                 include_pipeline_backward=False,
+                 include_transformer_backward=False,
+-                block_timings_by_kind=None,  # helper H4: extra layer kinds (Project 2)
+-                layer_block_kinds=(),
++                block_timings_by_kind=block_timings_by_kind,
++                layer_block_kinds=layer_block_kinds,
+             )
+ 
+             self.pipeline_graph = pipeline_graph
+@@ -874,7 +1257,8 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+                 mode="inference",
+                 batch_size=batch_size,
+                 seq_len=prefill_len,
+-                kv_cache_tokens=0 if getattr(self, "disable_kv_cache", False) else prefill_len,
++                # prefill_offset: tokens cached by earlier passes of a chunked prefill (else 0)
++                kv_cache_tokens=0 if getattr(self, "disable_kv_cache", False) else prefill_len + self.prefill_offset,
+             )
+             prefill_root = dispatcher.build_flattened_root_for_memory()
+             _, prefill_peak_gb = mem_estimator.simulate_peak(
+@@ -950,6 +1334,8 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+ 
+         max_peak_gb = max(prefill_peak_gb, decode_peak_gb)
+         self.memory_peak_gb = max_peak_gb
++        self.memory_prefill_peak_gb = prefill_peak_gb  # the two parts of the peak, for reporting
++        self.memory_decode_peak_gb = decode_peak_gb
+ 
+         hardware_mem_bytes = getattr(self.DRAM, "size", None)
+         if hardware_mem_bytes is None and hasattr(self.hw_config, "tech_config"):
+@@ -1086,6 +1472,39 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+         decode_fetch_bytes = token_bytes * num_layers * (
+             decode_len * (prefill_len + self.seq_len) // 2
+         )
++        kv_resident_bytes_dense = token_bytes * self.seq_len * num_layers
++        kv_resident_bytes = kv_resident_bytes_dense
++
++        # Project 2: per-layer KV accounting when some layers are local or MSA. A local
++        # layer keeps (after prefill) and reads (in each decode step) at most window_size
++        # tokens; an MSA layer keeps everything, reads its budget and scans its index
++        # keys. Every layer still writes the K/V of each new token (a local layer
++        # overwrites its oldest entry), so decode_store_bytes does not change.
++        window = self._attention_window()
++        layer_kinds = self.layer_attention_kinds()
++        local_layers = layer_kinds.count("local")
++        msa_layers = layer_kinds.count("msa")
++        msa_index_bytes = 0.0
++        if local_layers or msa_layers:
++            kv_batch = self._effective_transformer_batch()
++            fetch_tokens = 0
++            for kind in layer_kinds:
++                if kind == "global":
++                    fetch_tokens += decode_len * (prefill_len + self.seq_len) // 2
++                else:
++                    reach = self._attention_reach(kind)
++                    fetch_tokens += sum(min(prefill_len + step + 1, reach) for step in range(decode_len))
++            fetch_index_bytes = 0.0
++            if msa_layers:
++                fetch_index_bytes = sum(
++                    sum(self.kv_index_bytes_by_layer(prefill_len + step + 1, kv_batch)) for step in range(decode_len)
++                )
++                msa_index_bytes = sum(self.kv_index_bytes_by_layer(self.seq_len, kv_batch))
++            prefill_store_bytes = token_bytes * sum(self.kv_cache_tokens_by_layer(prefill_len)) + sum(
++                self.kv_index_bytes_by_layer(prefill_len, kv_batch)
++            )
++            decode_fetch_bytes = token_bytes * fetch_tokens + fetch_index_bytes
++            kv_resident_bytes = token_bytes * sum(self.kv_cache_tokens_by_layer(self.seq_len)) + msa_index_bytes
+ 
+         def _to_gib(byte_val: int) -> str:
+             gib_val = byte_val / (1024 ** 3)
+@@ -1111,7 +1530,18 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+                 f"decode_store={_to_gib(decode_store_bytes)}, "
+                 f"decode_fetch={_to_gib(decode_fetch_bytes)}"
+             )
+-        
++            if local_layers or msa_layers:
++                parts = []
++                if local_layers:
++                    parts.append(f"{local_layers} of {num_layers} layers are local (w={int(window.window_size)})")
++                if msa_layers:
++                    parts.append(f"{msa_layers} of {num_layers} layers use MSA "
++                                 f"(budget {self._attention_reach('msa')} tokens)")
++                print(
++                    f"[kv-cache] sliding window: {', '.join(parts)}; KV held at the end of decode="
++                    f"{_to_gib(kv_resident_bytes)} (every layer global: {_to_gib(kv_resident_bytes_dense)})"
++                )
++
+         total_energy = prefill_energy + decode_energy
+         prefill_denom = self._effective_transformer_batch() * prefill_len
+         decode_denom = self._effective_transformer_batch() * decode_len
+@@ -1135,6 +1565,17 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
+             "kv_cache_decode_store_bytes": decode_store_bytes,
+             "kv_cache_decode_fetch_bytes": decode_fetch_bytes,
+             "decode_tokens_per_s": decode_rates,
++            # Project 2 reporting: KV bytes held at the end of decode (per-layer windows
++            # applied), the number of local layers, and the priced decode steps as
++            # (step, context tokens, seconds).
++            "kv_cache_resident_bytes": kv_resident_bytes,
++            "local_layers": local_layers,
++            "msa_layers": msa_layers,
++            "msa_index_bytes": msa_index_bytes,
++            "decode_samples": [
++                (sample.step_id, sample.current_seq_len, sample.execution_time)
++                for sample in (decode_samples or [])
++            ],
+         }
+ 
+     @staticmethod
+diff --git a/llm_util.py b/llm_util.py
+index fe524c1bd0717640c4b77d65dcd816aedd25c437..8446a153dac8659afce84505691ac2145623842a 100644
+--- a/llm_util.py
++++ b/llm_util.py
+@@ -521,7 +521,7 @@ def attention_kv_cache_token_bytes(
+     )
+ 
+ 
+-def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_heads, intermediate_size, vocab_size, model_type="gpt"):
++def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_heads, intermediate_size, vocab_size, model_type="gpt", key_len=None):
+     """
+     Generate GEMM shapes [M, K, N] for a multi-head Transformer decoder block.
+ 
+@@ -532,11 +532,15 @@ def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_hea
+         num_heads (int): number of attention heads (H)
+         intermediate_size (int): first FFN layer output dimension (typically 4 * D)
+         vocab_size (int): vocabulary size (V)
++        key_len (int, optional): Project 2. Keys each query attends to in a local
++            (sliding-window) layer; the attention GEMMs then cover seq_len queries x
++            min(seq_len, key_len) keys. Default: seq_len (a global layer). mha/gqa only.
+         
+         for a standard multi-head attention, kv_heads = num_heads
+ 
+ 
+     """
++    attn_key_len = seq_len if key_len is None else min(int(seq_len), int(key_len))
+     assert num_heads % kv_heads == 0, "num_heads must be divisible by kv_heads"
+     head_dim, q_size, kv_size = attention_dim_sizes(
+         d_model,
+@@ -603,13 +607,13 @@ def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_hea
+             batch_size * kv_heads,
+             seq_len * shared_heads,
+             head_dim,
+-            seq_len,
++            attn_key_len,
+         )
+ 
+         gemms["attention_output"] = (
+             batch_size * kv_heads,
+             seq_len * shared_heads,
+-            seq_len,
++            attn_key_len,
+             head_dim,
+         )
+         gemms["output_proj"] = (batch_size, seq_len, q_size, d_model)
+@@ -641,7 +645,7 @@ def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_hea
+     return gemms
+ 
+ 
+-def process_gemm_shapes(self, batch_size, seq_len, d_model, num_heads, kv_heads, intermediate_size, vocab_size):
++def process_gemm_shapes(self, batch_size, seq_len, d_model, num_heads, kv_heads, intermediate_size, vocab_size, key_len=None):
+     """
+     Process GEMM shapes, reshape them into 3d.
+ 
+@@ -652,6 +656,8 @@ def process_gemm_shapes(self, batch_size, seq_len, d_model, num_heads, kv_heads,
+         num_heads (int): Number of attention heads.
+         intermediate_size (int): First FFN layer output dimension.
+         vocab_size (int): Vocabulary size.
++        key_len (int, optional): Project 2, keys per query of a local layer (see
++            multihead_decoder_gemm). Default: seq_len.
+     """
+     # Generate GEMM shapes in 4D
+     gemm_shapes_4d = multihead_decoder_gemm(
+@@ -664,6 +670,7 @@ def process_gemm_shapes(self, batch_size, seq_len, d_model, num_heads, kv_heads,
+         intermediate_size=intermediate_size,
+         vocab_size=vocab_size,
+         model_type=self.model_type,
++        key_len=key_len,
+     )
+ 
+     processed = OrderedDict()
+@@ -890,7 +897,10 @@ def estimate_inference_memory(exp_hw_config, exp_model_config, **kwargs):
+     num_SMs = tc.hw_config.tech_config.core.num_bundles
+ 
+     prefill_peak_gb = 0.0
+-    if prefill_len > 0:
++    if prefill_len > 0 and tc.prefill_chunk_passes(prefill_len):
++        # Project 2 case study (project_param.prefill_chunk): prefill in several passes.
++        prefill_peak_gb = tc.chunked_prefill(prefill_len, peak_only=True)[2]
++    elif prefill_len > 0:
+         transformer_timings, node_breakdown = tc.compute_all_gemm_and_node_times(
+             batch_size,
+             vocab_size,
+diff --git a/memory_estimation.py b/memory_estimation.py
+index 16fed53299b924d58ea73c5e2ae9a3cc45084839..0fe43f041b2e5a29dfccdbcf4804e9b7f2c2bf59 100644
+--- a/memory_estimation.py
++++ b/memory_estimation.py
+@@ -391,6 +391,12 @@ class MemoryEstimator:
+                     )
+ 
+         kv_cache_bytes_per_layer = 0.0
++        kv_cache_bytes_by_layer = None  # course helper H3, filled below for sliding-window models
++        # Project 2: without FlashAttention the attention-score tensor is seq x keys.
++        # If every layer is local, no layer ever builds more than seq x window_size.
++        attention_key_len = None
++        if mode == "inference" and callable(getattr(tc, "prefill_attention_key_len", None)):
++            attention_key_len = tc.prefill_attention_key_len(seq_len)
+         if gemm_shapes is None:
+             gemm_shapes_moe = llm_util.process_gemm_shapes(
+                 tc,
+@@ -401,6 +407,7 @@ class MemoryEstimator:
+                 kv_heads=tc.kv_heads,
+                 intermediate_size=tc.intermediate_size,
+                 vocab_size=tc.vocab_size,
++                key_len=attention_key_len,
+             )
+         else:
+             gemm_shapes_moe = gemm_shapes
+@@ -432,8 +439,17 @@ class MemoryEstimator:
+                 kv_heads=tc.kv_heads,
+                 intermediate_size=tc.intermediate_size,
+                 vocab_size=tc.vocab_size,
++                key_len=attention_key_len,
+             )
+ 
++        # Project 2 case study (project_param.prefill_logits: last): the prefill logits
++        # buffer holds one token per sequence instead of the whole prompt. Off by default.
++        prefill_logits_last = getattr(tc, "prefill_logits_last_only", None)
++        if gemm_shapes is None and mode == "inference" and callable(prefill_logits_last) and prefill_logits_last():
++            last_token_linear = llm_util.reshape_gemm_to_3d((batch_size, 1, tc.hidden_dim, tc.vocab_size))
++            gemm_shapes_moe = dict(gemm_shapes_moe, linear=last_token_linear)
++            gemm_shapes_dense = dict(gemm_shapes_dense, linear=last_token_linear)
++
+         gemm_type_map = {
+             "qkv_proj": "qkv",
+             "attention_score": "attention_score",
+@@ -653,6 +669,28 @@ class MemoryEstimator:
+                     * float(precision.kv_cache)
+                     * 2.0
+                 )
++                # Project 2 (course helper H3): a local (sliding-window) layer keeps at
++                # most window_size tokens of K/V, a global layer the whole context. The
++                # list has one entry per layer; simulate_train_graph.py sums it over the
++                # layers each GPU holds. An MSA layer (stretch case study) keeps the whole
++                # context plus its index keys.
++                tokens_by_layer = getattr(tc, "kv_cache_tokens_by_layer", None)
++                if callable(tokens_by_layer):
++                    layer_tokens = [int(tokens) for tokens in tokens_by_layer(kv_tokens)]
++                    index_bytes = [0.0] * len(layer_tokens)
++                    if callable(getattr(tc, "kv_index_bytes_by_layer", None)):
++                        index_bytes = [float(extra) for extra in tc.kv_index_bytes_by_layer(kv_tokens, batch_size)]
++                    if any(tokens != kv_tokens for tokens in layer_tokens) or any(index_bytes):
++                        bytes_per_token = (
++                            float(batch_size)
++                            * float(kv_heads_per_tp)
++                            * float(head_dim)
++                            * float(precision.kv_cache)
++                            * 2.0
++                        )
++                        kv_cache_bytes_by_layer = [
++                            bytes_per_token * tokens + extra for tokens, extra in zip(layer_tokens, index_bytes)
++                        ]
+ 
+         param_gather_bytes = 0.0
+         if mode == "training" and zero3_ephemeral_peak_bytes and dp > 1 and zero_stage >= 3:
+@@ -661,7 +699,12 @@ class MemoryEstimator:
+         if use_moe:
+             transformer_mem_layer_moe = transformer_act_layer_moe + weight_memory_layer_moe
+ 
++        project_memory_data: Dict[str, Any] = {}
++        if kv_cache_bytes_by_layer is not None:
++            project_memory_data["kv_cache_bytes_by_layer"] = kv_cache_bytes_by_layer
++
+         return {
++            **project_memory_data,
+             "activation_mem_per_layer": transformer_act_layer_dense,
+             "activation_mem_per_layer_inference": transformer_act_layer_inf_dense,
+             "weight_mem_per_layer": weight_memory_layer_dense,
+diff --git a/simulate_inference_graph.py b/simulate_inference_graph.py
+index bb5df6af2a1b502fabbab7b7e9615b4eb7d8075f..42045324b41a223a204e3c5ca9e44f841a7306d6 100644
+--- a/simulate_inference_graph.py
++++ b/simulate_inference_graph.py
+@@ -184,7 +184,21 @@ class DecodeGraph(Graph):
+         if last_step not in sample_points:
+             sample_points.append(last_step)
+ 
+-        return sorted(sample_points)
++        # Project 2 (sliding window): a local layer reads min(context, w) cached tokens,
++        # so the step time grows with the context until the context reaches w and then
++        # only the global layers keep growing. Price the step where the context is
++        # exactly w as well; the straight lines between samples then follow both slopes.
++        # (Step s runs at a context of seq_len + s + 1 tokens.)
++        model_cfg = getattr(self.model_config, "model_config", None)
++        window = getattr(getattr(model_cfg, "attention", None), "window", None)
++        if window is not None and any(window.local_layer_mask(self.config.num_layers)):
++            kink_step = int(window.window_size) - self.config.seq_len - 1
++            if 0 < kink_step < last_step and kink_step not in sample_points:
++                sample_points.append(kink_step)
++
++        # set(): with sample_every = 1 the loop above lists step 0 a second time, which
++        # the integration rejects ("Sample points must be strictly increasing").
++        return sorted(set(sample_points))
+ 
+     def _execute_decode_step(
+         self,
+diff --git a/train_timing.py b/train_timing.py
+index a54dee7d13579acce01b8e3f23884a00505cdcd4..c1fbce901c45611eb7291474f953d4eaa7afd712 100644
+--- a/train_timing.py
++++ b/train_timing.py
+@@ -1158,9 +1158,32 @@ class TimeCalculationLLM(TimeCalculation):
+         )
+         return reduction_time
+ 
+-    def flash_attention_kernel_forward(self, batch_size, hidden_dim, seq_len, num_heads, kv_heads, num_SMs) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
+-        """Return time for flash attention kernel."""
++    def _flash_utilization(self, banded: bool) -> Optional[float]:
++        """Case-study switch (helper H1): project_param.flash_utilization replaces the fixed
++        25% utilization of FlashAttention tiles; flash_utilization_band, if given, applies to
++        the band kernel of a local layer. None (the default) keeps RAPID-LLM's 25%."""
++        params = getattr(self, "project_param", None) or {}
++        value = params.get("flash_utilization")
++        if banded and params.get("flash_utilization_band") is not None:
++            value = params.get("flash_utilization_band")
++        if value is None:
++            return None
++        value = float(value)
++        if not 0.0 < value <= 1.0:
++            raise ValueError(f"project_param.flash_utilization values must be in (0, 1] (got {value})")
++        return value
++
++    def flash_attention_kernel_forward(self, batch_size, hidden_dim, seq_len, num_heads, kv_heads, num_SMs, attention_window: Optional[int] = None, attention_offset: int = 0) -> Tuple[Dict[str, float], Dict[str, float], Dict[str, float]]:
++        """Return time for flash attention kernel.
++
++        attention_window (Project 2): for a local (sliding-window) layer, the number of
++        keys a query attends to, itself included. None prices the full causal triangle.
++        attention_offset (Project 2 case study, prefill in chunks): tokens that are already
++        in the KV cache when these seq_len queries run. The queries then sit at positions
++        offset .. offset + seq_len - 1 and also attend to the cached keys before them.
++        """
+         
++        offset = int(attention_offset or 0)
+         shard_seq = math.ceil(seq_len / max(1, self.cp)) 
+         head_dim = getattr(self, "head_dim", None)
+         if head_dim is None:
+@@ -1170,7 +1193,7 @@ class TimeCalculationLLM(TimeCalculation):
+         Bc = self.attention_tile_size # kv tile size
+         Br = min(Bc, d) # q tile size
+         Tr = math.ceil(shard_seq / Br) #number of q tiles
+-        Tc =  math.ceil(shard_seq / Bc) #number of kv tiles
++        Tc =  math.ceil((offset + shard_seq) / Bc) #number of kv tiles (offset is 0 unless prefill runs in chunks)
+ 
+         # For LLM (causal) flash-attn, skip tiles that are strictly above the diagonal (upper triangular).
+         # We still count full work for diagonal tiles; we do not model any fine-grained masking within a tile.
+@@ -1178,13 +1201,20 @@ class TimeCalculationLLM(TimeCalculation):
+         if causal:
+             active_tiles = 0
+             for r in range(Tr):
+-                max_q = (r + 1) * Br - 1
++                max_q = offset + (r + 1) * Br - 1
+                 max_c = max_q // Bc
+                 if max_c < 0:
+                     continue
+                 if max_c >= Tc:
+                     max_c = Tc - 1
+-                active_tiles += max_c + 1
++                # Project 2: a local layer computes only the band of width w. Query q
++                # attends to keys q - w + 1 .. q, so the first key any query of q tile r
++                # needs is r*Br - w + 1; the kv tiles to its left are skipped as well.
++                # Tiles cut by the band edge count in full, like the diagonal tiles above.
++                min_c = 0
++                if attention_window is not None:
++                    min_c = max(0, offset + r * Br - int(attention_window) + 1) // Bc
++                active_tiles += max_c - min_c + 1
+         else:
+             active_tiles = Tc * Tr
+ 
+@@ -1198,7 +1228,8 @@ class TimeCalculationLLM(TimeCalculation):
+         
+         # attention score gemm
+         load_q_bytes = Br * d * self.precision.activations #load query for one tile assuming k is already in shared memory
+-        attn_score_time_per_tile = self.get_gemm_time(Br, d, Bc, "attention_score_f",read_bytes_l2=load_q_bytes, flashattn_enable=True)[0] 
++        flash_util = self._flash_utilization(banded=attention_window is not None and int(attention_window) < offset + shard_seq)
++        attn_score_time_per_tile = self.get_gemm_time(Br, d, Bc, "attention_score_f",read_bytes_l2=load_q_bytes, flashattn_enable=True, flash_util=flash_util)[0]
+         attn_score_time = attn_score_time_per_tile * active_tiles #attention score gemm time for one head
+ 
+         # Softmax time
+@@ -1208,7 +1239,7 @@ class TimeCalculationLLM(TimeCalculation):
+         
+         # attention output gemm
+         output_bytes = Br * d * self.precision.activations #load value for one tile S is already in shared memory
+-        attn_output_time_per_tile = self.get_gemm_time(Br, Bc, d, "attention_output", read_bytes_l2=output_bytes, write_bytes_l2=output_bytes, flashattn_enable=True)[0] 
++        attn_output_time_per_tile = self.get_gemm_time(Br, Bc, d, "attention_output", read_bytes_l2=output_bytes, write_bytes_l2=output_bytes, flashattn_enable=True, flash_util=flash_util)[0] 
+         attn_output_time = attn_output_time_per_tile * active_tiles #attention output gemm time for one head
+         
+         
+@@ -1218,7 +1249,16 @@ class TimeCalculationLLM(TimeCalculation):
+         attn_output_time *= batch_size * num_heads / max(1, self.tp)
+         attn_output_time += self.O
+ 
+-        attention_forward_gemm_time = initial_load_time + attn_score_time + attn_scale_softmax_time + attn_output_time
++        # Project 2 case study (prefill in chunks): the K/V of earlier chunks are in the KV
++        # cache, so a later pass reads the part it attends to from HBM once more. A global
++        # layer reads all cached tokens, a local layer the w - 1 before its first query.
++        cached_kv_read_time = 0.0
++        if offset > 0:
++            cached_tokens = offset if attention_window is None else min(offset, int(attention_window) - 1)
++            cached_kv_bytes = batch_size * cached_tokens * 2 * kv_heads * d * self.precision.kv_cache / max(1, self.tp)
++            cached_kv_read_time = self.roofline(0, cached_kv_bytes, "flash_attention_cached_kv_read", mem_level=self.num_levels - 1)
++
++        attention_forward_gemm_time = initial_load_time + attn_score_time + attn_scale_softmax_time + attn_output_time + cached_kv_read_time
+         attention_forward_time = attention_forward_gemm_time + attention_forward_reduction_time
+ 
+         # HBM traffic consists of only reading Q, K, V once and writing output once
+@@ -3724,8 +3764,17 @@ class TimeCalculationLLM(TimeCalculation):
+         intermediate_size,
+         num_SMs,
+         use_moe_override: Optional[bool] = None,
++        attention_window: Optional[int] = None,
++        attention_offset: int = 0,
+     ):
+-        """Compute latency for all GEMM operations and node breakdown times."""
++        """Compute latency for all GEMM operations and node breakdown times.
++
++        attention_window (Project 2): price the block as a local (sliding-window) layer
++        whose queries attend to at most that many keys. Only the attention operation
++        changes; None is the usual global layer.
++        attention_offset (Project 2 case study, prefill in chunks): tokens already in the
++        KV cache when this pass of seq_len tokens runs; 0 is the usual single pass.
++        """
+ 
+         use_moe_layer = self.use_moe if use_moe_override is None else bool(use_moe_override)
+         gemm_ctx = self
+@@ -3763,6 +3812,7 @@ class TimeCalculationLLM(TimeCalculation):
+             kv_heads,
+             intermediate_size,
+             vocab_size,
++            key_len=attention_window,  # Project 2: keys per query when FlashAttention is off
+         )
+ 
+         gemm_qkv_proj = gemm_shapes["qkv_proj"]
+@@ -3772,8 +3822,17 @@ class TimeCalculationLLM(TimeCalculation):
+         gemm_ffn1 = gemm_shapes["ffn1"]
+         gemm_ffn2 = gemm_shapes["ffn2"]
+         gemm_linear = gemm_shapes["linear"]
++        # Project 2 case study (project_param.prefill_logits: last, inference only): the
++        # output head runs on the last prompt token of each sequence. Off by default.
++        prefill_logits_last = getattr(self, "prefill_logits_last_only", None)
++        if callable(prefill_logits_last) and prefill_logits_last():
++            gemm_linear = llm_util.reshape_gemm_to_3d((batch_size, 1, hidden_dim, vocab_size))
+         gemm_router = gemm_shapes["router"]
+         mla_attention = self.attention_type == "mla"
++        if mla_attention and attention_window is not None:
++            raise NotImplementedError("attention_window is priced for mha/gqa attention only")
++        if attention_offset and (mla_attention or not self.flash_attention):
++            raise NotImplementedError("attention_offset (prefill in chunks) is priced for FlashAttention with mha/gqa only")
+         mla_include_backward = str(
+             getattr(
+                 self,
+@@ -3948,6 +4007,8 @@ class TimeCalculationLLM(TimeCalculation):
+                 num_heads,
+                 kv_heads,
+                 num_SMs,
++                attention_window=attention_window,
++                attention_offset=attention_offset,
+             )
+             attention_b, attention_gemm_b, attention_reduction_b, attention_size_b = self.flash_attention_kernel_backward(
+                 batch_size,
+@@ -4299,6 +4360,11 @@ class TimeCalculationLLM(TimeCalculation):
+             linear_softmax_f = 0.0
+             linear_softmax_b = 0.0
+             linear_softmax_mem = {}
++        # Project 2 case study (prefill in chunks with project_param.prefill_logits: last):
++        # only the last pass of a prompt runs the output head.
++        if getattr(self, "prefill_pass_skips_head", False):
++            linear_softmax_f = 0.0
++            linear_softmax_mem = {}
+         transformer_timings["linear_softmax"] = OperationTiming(
+             "linear_softmax",
+             forward=DirectionTiming(

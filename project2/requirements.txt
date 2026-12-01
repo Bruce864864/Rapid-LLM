@@ -1,0 +1,4 @@
+# Project 2: packages for the figures and the slides, on top of ../requirements.txt.
+# The simulator, the required evaluation and the case studies need only ../requirements.txt.
+matplotlib==3.11.2
+python-pptx==1.0.2
